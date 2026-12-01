@@ -1,0 +1,67 @@
+export type Chip = 'YM2413' | 'VRC7';
+export const AUDIO_RATE = 44100;
+export const DEFAULT_CLOCK = 3579545;
+export const CLOCK_MIN = 100000;
+export const CLOCK_MAX = 10000000;
+export const MELODY = 9;
+export const VOICES = 14;
+export const DEFAULT_PATCH = [0x21, 0x21, 0x1c, 0x07, 0xc2, 0x91, 0x25, 0x07];
+export const DRUMS = [
+  { name: '底鼓', code: 'BD', bit: 4, voice: 9, channel: 6, address: 0x36, shift: 0, keyboard: 'ControlRight', label: '右 Ctrl' },
+  { name: '踩镲', code: 'HH', bit: 0, voice: 10, channel: 7, address: 0x37, shift: 4, keyboard: 'ArrowRight', label: '→' },
+  { name: '军鼓', code: 'SD', bit: 3, voice: 11, channel: 7, address: 0x37, shift: 0, keyboard: 'ArrowLeft', label: '←' },
+  { name: '通鼓', code: 'TOM', bit: 2, voice: 12, channel: 8, address: 0x38, shift: 4, keyboard: 'ArrowDown', label: '↓' },
+  { name: '吊镲', code: 'CYM', bit: 1, voice: 13, channel: 8, address: 0x38, shift: 0, keyboard: 'ArrowUp', label: '↑' },
+] as const;
+export const PALETTE = [
+  '#7ae4ba', '#6ebcfc', '#ecbc6f', '#c69cf4', '#f18fa1', '#8cd2d9', '#acda79',
+  '#ed9a68', '#a4a9fc', '#edab71', '#7bd4dc', '#ef8d96', '#d5afef', '#e9d478',
+];
+export const KEY_NOTES: Record<string, number> = {
+  ShiftLeft: 53, KeyZ: 55, KeyX: 57, KeyC: 59, KeyV: 60, KeyB: 62,
+  KeyN: 64, KeyM: 65, Comma: 67, Period: 69, Slash: 71, ShiftRight: 72,
+  KeyA: 54, KeyS: 56, KeyD: 58, KeyF: 59, KeyG: 61, KeyH: 63,
+  KeyK: 66, KeyL: 68, Semicolon: 70,
+};
+const NOTE_NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
+
+export function frequency(fnum: number, block: number, clock: number) {
+  return fnum * 2 ** block * clock / (72 * 2 ** 19);
+}
+export function noteFrequency(note: number) {
+  return 440 * 2 ** ((note - 69) / 12);
+}
+export function nearestNote(hz: number) {
+  return hz > 0 ? Math.round(69 + 12 * Math.log2(hz / 440)) : null;
+}
+export function noteName(note: number) {
+  return NOTE_NAMES[((note % 12) + 12) % 12] + (Math.floor(note / 12) - 1);
+}
+export function noteRegisters(note: number, clock: number) {
+  const hz = noteFrequency(note);
+  let block = 0;
+  let fnum = Math.round(hz / frequency(1, block, clock));
+  while (fnum > 511 && block < 7) {
+    block++;
+    fnum = Math.round(hz / frequency(1, block, clock));
+  }
+  return { fnum: Math.max(1, Math.min(511, fnum)), block };
+}
+export function canonicalAddress(address: number) {
+  return (address >= 0x19 && address <= 0x3f && (address & 0xf) >= 9) ? address - 9 : address;
+}
+export function registerAllowed(address: number, chip: Chip) {
+  const row = address >> 4;
+  const column = address & 15;
+  if (row === 0) return column < 8 || column === 15 || (column === 14 && chip === 'YM2413');
+  return row <= 3 && column < (chip === 'YM2413' ? 9 : 6);
+}
+export function readFnum(registers: Uint8Array, channel: number) {
+  return registers[0x10 + channel] | ((registers[0x20 + channel] & 1) << 8);
+}
+export function readBlock(registers: Uint8Array, channel: number) {
+  return (registers[0x20 + channel] >> 1) & 7;
+}
+export function hex(value: number) {
+  return value.toString(16).toUpperCase().padStart(2, '0');
+}
