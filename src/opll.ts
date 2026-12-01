@@ -1,5 +1,6 @@
 export type Chip = 'YM2413' | 'VRC7';
 export const AUDIO_RATE = 44100;
+export const DEFAULT_A4 = 440;
 export const UI_REFRESH_LIMIT = 60;
 export const DEFAULT_CLOCK = 3579545;
 export const CLOCK_MIN = 100000;
@@ -8,11 +9,11 @@ export const MELODY = 9;
 export const VOICES = 14;
 export const DEFAULT_PATCH = [0x21, 0x21, 0x1c, 0x07, 0xc2, 0x91, 0x25, 0x07];
 export const DRUMS = [
-  { name: '底鼓', code: 'BD', bit: 4, voice: 9, channel: 6, address: 0x36, shift: 0, keyboard: 'Space', label: '空格' },
-  { name: '踩镲', code: 'HH', bit: 0, voice: 10, channel: 7, address: 0x37, shift: 4, keyboard: 'ArrowRight', label: '→' },
-  { name: '军鼓', code: 'SD', bit: 3, voice: 11, channel: 7, address: 0x37, shift: 0, keyboard: 'ArrowLeft', label: '←' },
-  { name: '通鼓', code: 'TOM', bit: 2, voice: 12, channel: 8, address: 0x38, shift: 4, keyboard: 'ArrowDown', label: '↓' },
-  { name: '吊镲', code: 'CYM', bit: 1, voice: 13, channel: 8, address: 0x38, shift: 0, keyboard: 'ArrowUp', label: '↑' },
+  { code: 'BD', bit: 4, voice: 9, channel: 6, address: 0x36, shift: 0, keyboard: 'Space', label: '', slot: null },
+  { code: 'HH', bit: 0, voice: 10, channel: 7, address: 0x37, shift: 4, keyboard: 'ArrowRight', label: '→', slot: 0 },
+  { code: 'SD', bit: 3, voice: 11, channel: 7, address: 0x37, shift: 0, keyboard: 'ArrowLeft', label: '←', slot: 1 },
+  { code: 'TOM', bit: 2, voice: 12, channel: 8, address: 0x38, shift: 4, keyboard: 'ArrowDown', label: '↓', slot: 0 },
+  { code: 'CYM', bit: 1, voice: 13, channel: 8, address: 0x38, shift: 0, keyboard: 'ArrowUp', label: '↑', slot: 1 },
 ] as const;
 export const PALETTE = [
   '#7ae4ba', '#6ebcfc', '#ecbc6f', '#c69cf4', '#f18fa1', '#8cd2d9', '#acda79',
@@ -38,17 +39,17 @@ const NOTE_NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A'
 export function frequency(fnum: number, block: number, clock: number) {
   return fnum * 2 ** block * clock / (72 * 2 ** 19);
 }
-export function noteFrequency(note: number) {
-  return 440 * 2 ** ((note - 69) / 12);
+export function noteFrequency(note: number, a4 = DEFAULT_A4) {
+  return a4 * 2 ** ((note - 69) / 12);
 }
-export function nearestNote(hz: number) {
-  return hz > 0 ? Math.round(69 + 12 * Math.log2(hz / 440)) : null;
+export function nearestNote(hz: number, a4 = DEFAULT_A4) {
+  return hz > 0 ? Math.round(69 + 12 * Math.log2(hz / a4)) : null;
 }
 export function noteName(note: number) {
   return NOTE_NAMES[((note % 12) + 12) % 12] + (Math.floor(note / 12) - 1);
 }
-export function noteRegisters(note: number, clock: number) {
-  const hz = noteFrequency(note);
+export function noteRegisters(note: number, clock: number, a4 = DEFAULT_A4) {
+  const hz = noteFrequency(note, a4);
   let block = 0;
   let fnum = Math.round(hz / frequency(1, block, clock));
   while (fnum > 511 && block < 7) {

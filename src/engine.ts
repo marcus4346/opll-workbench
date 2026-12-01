@@ -8,8 +8,9 @@ import {
 } from './register-state.ts';
 import { Core } from './wasm.ts';
 import type { Song } from './vgm.ts';
+import { DEFAULT_SCOPE_SAMPLES } from './preferences.ts';
 
-export const SCOPE_LENGTH = 512;
+export const SCOPE_LENGTH = DEFAULT_SCOPE_SAMPLES;
 export const SCOPE_HISTORY = SCOPE_LENGTH * 2;
 export type BulkField = 'INST' | 'VOL' | 'SUS';
 
@@ -23,7 +24,7 @@ export type Command =
   | { kind: 'toggle'; address: number; mask: number }
   | { kind: 'fnum'; channel: number; value?: number; amount?: number }
   | { kind: 'mode'; rhythm: boolean }
-  | { kind: 'note'; id: string; note: number; down: boolean; preferred: number }
+  | { kind: 'note'; id: string; note: number; down: boolean; preferred: number; a4?: number }
   | { kind: 'drum'; voice: number; down: boolean; id?: string }
   | { kind: 'drum-gate'; voice: number; value: boolean }
   | { kind: 'release' }
@@ -32,7 +33,8 @@ export type Command =
   | { kind: 'song-loop'; loop: boolean }
   | { kind: 'song-toggle' }
   | { kind: 'song-stop' }
-  | { kind: 'gain'; gain: number };
+  | { kind: 'gain'; gain: number }
+  | { kind: 'scope-window'; samples: number };
 
 export type Transport = 'manual' | 'playing' | 'paused' | 'ended';
 
@@ -44,6 +46,7 @@ export interface Snapshot {
   drums: Uint32Array;
   envelopes: Uint16Array;
   scope: Float32Array;
+  scopeLength: number;
   scopeCursor: number;
   scopeFrames: number;
   scopeEpoch: number;
@@ -61,7 +64,8 @@ export class Engine {
   readonly registers = new Uint8Array(64);
   private readonly revisions = new Uint32Array(64);
   private readonly drums = new Uint32Array(5);
-  private readonly scope = new Float32Array(VOICES * SCOPE_HISTORY);
+  private scope = new Float32Array(VOICES * SCOPE_HISTORY);
+  private scopeLength = SCOPE_LENGTH;
   private readonly drumHolds = new Map<string, number>();
   private readonly owners: (VoiceOwner | undefined)[] = Array(9).fill(undefined);
   private readonly envelopes = new Uint16Array(18);
@@ -77,7 +81,7 @@ export class Engine {
   private event = 0;
   private position = 0;
   private loop = false;
-  private gain = 0.64;
+  private gain = 1;
   chip: Chip = 'YM2413';
   clock = DEFAULT_CLOCK;
   transport: Transport = 'manual';
@@ -136,7 +140,7 @@ export class Engine {
     this.write(0x20 + channel, (this.registers[0x20 + channel] & 0xef) | (value ? 16 : 0));
   }
 
-  private note(id: string, note: number, down: boolean, preferred: number) {
+  private note(id: string, note: number, down: boolean, preferred: number, a4?: number) {
     const active = this.owners.findIndex(owner => owner?.id === id);
     if (!down) {
       if (active >= 0) {
@@ -157,7 +161,7 @@ export class Engine {
       usable.reduce((oldest, candidate) =>
         (this.owners[candidate]?.stamp ?? 0) < (this.owners[oldest]?.stamp ?? 0) ? candidate : oldest));
     if (this.registers[0x20 + channel] & 16) this.gate(channel, false);
-    const pitch = noteRegisters(note, this.clock);
+    const pitch = noteRegisters(note, this.clock, a4);
     this.write(0x10 + channel, pitch.fnum & 255);
     this.write(0x20 + channel, (this.registers[0x20 + channel] & 0xe0) | 16 | (pitch.block << 1) | (pitch.fnum >> 8));
     this.owners[channel] = { id, stamp: ++this.stamp };
@@ -265,6 +269,14 @@ export class Engine {
   command(command: Command) {
     switch (command.kind) {
       case 'gain': this.gain = command.gain; return;
+      case 'scope-window':
+        if (command.samples === this.scopeLength) return;
+        this.scopeLength = command.samples;
+        this.scope = new Float32Array(VOICES * command.samples * 2);
+        this.scopeCursor = 0;
+        this.scopeFrames = 0;
+        this.scopeEpoch++;
+        return;
       case 'song': {
         if (this.transport === 'manual') this.remember();
         this.song = command.song;
@@ -343,7 +355,7 @@ export class Engine {
         this.mode(command.rhythm);
         this.settingsRevision++;
         return;
-      case 'note': this.note(command.id, command.note, command.down, command.preferred); return;
+      case 'note': this.note(command.id, command.note, command.down, command.preferred, command.a4); return;
       case 'drum': this.drum(command.voice, command.down, command.id ?? String(command.voice)); return;
       case 'drum-gate': this.drumGate(command.voice, command.value); return;
       case 'gate':
@@ -364,6 +376,7 @@ export class Engine {
       output.fill(0);
       return;
     }
+    const historyLength = this.scopeLength * 2;
     let offset = 0;
     while (offset < output.length) {
       let count = Math.min(output.length - offset, 512);
@@ -393,11 +406,11 @@ export class Engine {
         const base = index * (VOICES + 1);
         output[offset + index] = block[base] * this.gain;
         for (let voice = 0; voice < VOICES; voice++) {
-          this.scope[voice * SCOPE_HISTORY + this.scopeCursor] = block[base + voice + 1];
+          this.scope[voice * historyLength + this.scopeCursor] = block[base + voice + 1];
         }
-        this.scopeCursor = (this.scopeCursor + 1) % SCOPE_HISTORY;
+        this.scopeCursor = (this.scopeCursor + 1) % historyLength;
       }
-      this.scopeFrames = Math.min(SCOPE_HISTORY, this.scopeFrames + count);
+      this.scopeFrames = Math.min(historyLength, this.scopeFrames + count);
       offset += count;
     }
   }
@@ -408,7 +421,8 @@ export class Engine {
     return {
       chip: this.chip, clock: this.clock, registers: this.registers.slice(),
       revisions: this.revisions.slice(), drums: this.drums.slice(), envelopes: this.envelopes.slice(),
-      scope: this.scope.slice(), scopeCursor: this.scopeCursor, scopeFrames: this.scopeFrames, scopeEpoch: this.scopeEpoch,
+      scope: this.scope.slice(), scopeLength: this.scopeLength, scopeCursor: this.scopeCursor,
+      scopeFrames: this.scopeFrames, scopeEpoch: this.scopeEpoch,
       position: this.position, transport: this.transport, drumLatches: this.drumLatches,
       settingsRevision: this.settingsRevision,
       session: { activeChip: this.session.activeChip, banks: { ...this.session.banks } },

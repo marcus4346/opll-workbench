@@ -43,5 +43,5 @@ export function demoSong() {
   header.setUint32(0x1c, 0x40 + loop - 0x1c, true);
   header.setUint32(0x34, 12, true);
   data.set(commands, 0x40);
-  return parseVgm(data.buffer, 'OPLL 试听示例');
+  return parseVgm(data.buffer, 'OPLL Demo');
 }

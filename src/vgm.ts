@@ -1,4 +1,5 @@
 import { AUDIO_RATE, CLOCK_MAX, CLOCK_MIN, type Chip } from './opll.ts';
+import { WorkbenchError } from './messages.ts';
 
 export interface Song {
   name: string;
@@ -13,9 +14,14 @@ export interface Song {
 
 export async function readVgm(file: Blob, name?: string) {
   const signature = new Uint8Array(await file.slice(0, 2).arrayBuffer());
-  const buffer = signature[0] === 0x1f && signature[1] === 0x8b
-    ? await new Response(file.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
-    : await file.arrayBuffer();
+  let buffer: ArrayBuffer;
+  try {
+    buffer = signature[0] === 0x1f && signature[1] === 0x8b
+      ? await new Response(file.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
+      : await file.arrayBuffer();
+  } catch {
+    throw new WorkbenchError('vgmReadError');
+  }
   return parseVgm(buffer, name);
 }
 
@@ -31,7 +37,7 @@ function foreignLength(command: number) {
 export function parseVgm(buffer: ArrayBuffer, name = 'VGM') : Song {
   const data = new Uint8Array(buffer);
   const view = new DataView(buffer);
-  if (data.length < 0x40 || view.getUint32(0) !== 0x56676d20) throw new Error('文件缺少 VGM 文件头');
+  if (data.length < 0x40 || view.getUint32(0) !== 0x56676d20) throw new WorkbenchError('vgmHeaderError');
   const version = view.getUint32(8, true);
   const declaredEnd = view.getUint32(4, true);
   const end = declaredEnd ? declaredEnd + 4 : data.length;
@@ -39,10 +45,10 @@ export function parseVgm(buffer: ArrayBuffer, name = 'VGM') : Song {
   const clock = clockField & 0x3fffffff;
   const chip: Chip = version >= 0x151 && (clockField >>> 31) ? 'VRC7' : 'YM2413';
   const dual = Boolean(clockField & 0x40000000);
-  if (clock < CLOCK_MIN || clock > CLOCK_MAX) throw new Error('文件中没有可用的 YM2413／VRC7 时钟');
+  if (clock < CLOCK_MIN || clock > CLOCK_MAX) throw new WorkbenchError('vgmClockError');
   const dataOffset = version >= 0x150 ? view.getUint32(0x34, true) : 0;
   const start = dataOffset ? dataOffset + 0x34 : 0x40;
-  if (start < 0x40 || start >= end || end > data.length) throw new Error('VGM 数据范围无效');
+  if (start < 0x40 || start >= end || end > data.length) throw new WorkbenchError('vgmRangeError');
   const loopOffset = view.getUint32(0x1c, true);
   const loopPosition = loopOffset ? loopOffset + 0x1c : -1;
   const events: number[] = [];
@@ -57,7 +63,7 @@ export function parseVgm(buffer: ArrayBuffer, name = 'VGM') : Song {
     if (pos === loopPosition) loop = { event: events.length, sample };
     const command = data[pos];
     const requireBytes = (length: number) => {
-      if (pos + length > end) throw new Error('VGM 指令数据不完整');
+      if (pos + length > end) throw new WorkbenchError('vgmShortCommand');
       return length;
     };
 
@@ -85,21 +91,21 @@ export function parseVgm(buffer: ArrayBuffer, name = 'VGM') : Song {
       pos++;
     } else if (command === 0x67) {
       requireBytes(7);
-      if (data[pos + 1] !== 0x66) throw new Error('VGM 数据块缺少标记');
+      if (data[pos + 1] !== 0x66) throw new WorkbenchError('vgmBlockError');
       pos += requireBytes(7 + (view.getUint32(pos + 3, true) & 0x7fffffff));
     } else if (command === 0x68) {
       otherChips = true;
       pos += requireBytes(12);
     } else {
       const length = foreignLength(command);
-      if (!length) throw new Error('不支持的 VGM 指令 0x' + command.toString(16));
+      if (!length) throw new WorkbenchError('vgmCommandError', { command: '0x' + command.toString(16) });
       otherChips ||= command !== 0xa1;
       pos += requireBytes(length);
     }
-    if (sample > 0xffffffff) throw new Error('VGM 时间轴超出范围');
+    if (sample > 0xffffffff) throw new WorkbenchError('vgmTimeError');
   }
-  if (!prevEnd) throw new Error('VGM 缺少结束指令');
-  if (!events.length) throw new Error('文件里没有第一颗 OPLL 的寄存器写入');
+  if (!prevEnd) throw new WorkbenchError('vgmEndError');
+  if (!events.length) throw new WorkbenchError('vgmNoWrites');
   return { name, chip, clock, total: sample, loop: loop && loop.sample < sample ? loop : null,
     events: Uint32Array.from(events), otherChips, dual };
 }

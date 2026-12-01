@@ -1,10 +1,12 @@
-import { AUDIO_RATE, noteRegisters, type Chip } from './opll.ts';
+import { AUDIO_RATE, type Chip } from './opll.ts';
 import { Core } from './wasm.ts';
 
 export interface EnvelopeRequest {
   id: number;
   module?: WebAssembly.Module;
-  patch: number[];
+  sound: { kind: 'custom'; patch: number[] } |
+    { kind: 'preset'; instrument: number } |
+    { kind: 'drum'; channel: number; mask: number };
   clock: number;
   chip: Chip;
   fnum: number;
@@ -19,20 +21,27 @@ self.onmessage = ({ data }: MessageEvent<EnvelopeRequest>) => {
   if (data.module) core = new Core(data.module);
   if (!core) return;
   core.reset(data.clock, data.chip);
-  data.patch.forEach((byte, address) => core!.write(address, byte));
-  const pitch = data.fnum ? data : noteRegisters(60, data.clock);
-  const key = (data.flags & 32) | (pitch.block << 1) | (pitch.fnum >> 8);
-  core.write(0x10, pitch.fnum & 255);
-  core.write(0x20, key | 16);
+  const { sound } = data;
+  const channel = sound.kind === 'drum' ? sound.channel : 0;
+  if (sound.kind === 'custom') sound.patch.forEach((byte, address) => core!.write(address, byte));
+  if (sound.kind === 'preset') core.write(0x30 + channel, sound.instrument << 4);
+  if (sound.kind === 'drum') core.write(0x0e, 32);
+  const key = (data.flags & 32) | (data.block << 1) | (data.fnum >> 8);
+  core.write(0x10 + channel, data.fnum & 255);
+  core.write(0x20 + channel, sound.kind === 'drum' ? key : key | 16);
+  if (sound.kind === 'drum') core.write(0x0e, 32 | sound.mask);
   const length = data.gateMs + 850;
   const mod = new Uint8Array(length);
   const car = new Uint8Array(length);
   for (let ms = 0; ms < length; ms++) {
-    if (ms === data.gateMs) core.write(0x20, key);
+    if (ms === data.gateMs) {
+      if (sound.kind === 'drum') core.write(0x0e, 32);
+      else core.write(0x20 + channel, key);
+    }
     const frames = Math.floor((ms + 1) * AUDIO_RATE / 1000) - Math.floor(ms * AUDIO_RATE / 1000);
     core.render(frames);
-    mod[ms] = core.envelope(0) & 127;
-    car[ms] = core.envelope(1) & 127;
+    mod[ms] = core.envelope(channel * 2) & 127;
+    car[ms] = core.envelope(channel * 2 + 1) & 127;
   }
   self.postMessage({ id: data.id, gateMs: data.gateMs, mod, car }, { transfer: [mod.buffer, car.buffer] });
 };

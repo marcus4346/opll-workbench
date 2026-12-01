@@ -1,5 +1,5 @@
 import { PALETTE } from './opll.ts';
-import { SCOPE_HISTORY, SCOPE_LENGTH, type Snapshot } from './engine.ts';
+import type { Snapshot } from './engine.ts';
 import { alignScope, scopeReference, scopeSample } from './scope-align.ts';
 
 function prepare(canvas: HTMLCanvasElement, rows: number, columns: number) {
@@ -44,25 +44,27 @@ const scopeViews = new WeakMap<HTMLCanvasElement, ScopeView>();
 
 function updateScope(canvas: HTMLCanvasElement, state: Snapshot, voice: number) {
   let view = scopeViews.get(canvas);
-  if (!view) {
-    view = { history: new Float32Array(SCOPE_HISTORY), samples: new Float32Array(SCOPE_LENGTH), epoch: -1, triggered: false };
+  const length = state.scopeLength;
+  const historyLength = length * 2;
+  if (!view || view.samples.length !== length) {
+    view = { history: new Float32Array(historyLength), samples: new Float32Array(length), epoch: -1, triggered: false };
     scopeViews.set(canvas, view);
   }
   if (view.snapshot === state) return view;
   if (view.epoch !== state.scopeEpoch) view.reference = undefined;
   view.epoch = state.scopeEpoch;
   view.snapshot = state;
-  const count = Math.max(SCOPE_LENGTH, state.scopeFrames);
-  const offset = voice * SCOPE_HISTORY;
-  const oldest = (state.scopeCursor - count + SCOPE_HISTORY) % SCOPE_HISTORY;
+  const count = Math.max(length, state.scopeFrames);
+  const offset = voice * historyLength;
+  const oldest = (state.scopeCursor - count + historyLength) % historyLength;
   for (let i = 0; i < count; i++) {
-    view.history[i] = state.scope[offset + ((oldest + i) % SCOPE_HISTORY)];
+    view.history[i] = state.scope[offset + ((oldest + i) % historyLength)];
   }
   const history = view.history.subarray(0, count);
-  const alignment = alignScope(history, view.reference);
-  view.reference = alignment.triggered ? scopeReference(history, alignment) : undefined;
+  const alignment = alignScope(history, view.reference, length);
+  view.reference = alignment.triggered ? scopeReference(history, alignment, length) : undefined;
   view.triggered = alignment.triggered;
-  for (let i = 0; i < SCOPE_LENGTH; i++) {
+  for (let i = 0; i < length; i++) {
     view.samples[i] = scopeSample(history, alignment.start + i) - alignment.level;
   }
   return view;
@@ -74,7 +76,8 @@ export function drawScope(canvas: HTMLCanvasElement, state: Snapshot, voice: num
   const { ctx, width, height } = graph;
   const { samples, triggered } = updateScope(canvas, state, voice);
   let peak = 0;
-  for (let index = 0; index < SCOPE_LENGTH; index++) {
+  const last = samples.length - 1;
+  for (let index = 0; index <= last; index++) {
     peak = Math.max(peak, Math.abs(samples[index]));
   }
   const factor = height * 0.43 / Math.max(0.13, peak);
@@ -82,16 +85,27 @@ export function drawScope(canvas: HTMLCanvasElement, state: Snapshot, voice: num
   ctx.strokeStyle = PALETTE[voice];
   ctx.globalAlpha = peak > 0.001 ? 0.98 : 0.43;
   ctx.beginPath();
-  for (let index = 0; index < SCOPE_LENGTH; index++) {
-    const value = samples[index];
-    const x = (index * width) / (SCOPE_LENGTH - 1);
-    const y = height / 2 - value * factor;
-    if (index === 0) ctx.moveTo(x, y);
-    else {
-      if (triggered && index === SCOPE_LENGTH / 2) ctx.lineTo(width / 2, height / 2);
-      ctx.lineTo(x, y);
+  let centerPending = triggered;
+  const drawPoint = (index: number) => {
+    if (centerPending && index >= last / 2) {
+      ctx.lineTo(width / 2, height / 2);
+      centerPending = false;
     }
+    ctx.lineTo(index * width / last, height / 2 - samples[index] * factor);
+  };
+  const stride = Math.max(1, Math.ceil(samples.length / 600));
+  ctx.moveTo(0, height / 2 - samples[0] * factor);
+  for (let start = 1; start < last; start += stride) {
+    let low = start;
+    let high = start;
+    for (let index = start + 1; index < Math.min(last, start + stride); index++) {
+      if (samples[index] < samples[low]) low = index;
+      if (samples[index] > samples[high]) high = index;
+    }
+    drawPoint(Math.min(low, high));
+    if (low !== high) drawPoint(Math.max(low, high));
   }
+  drawPoint(last);
   ctx.stroke();
   ctx.globalAlpha = 1;
 }

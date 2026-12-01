@@ -5,10 +5,12 @@ import assert from 'node:assert/strict';
 import { Engine, SCOPE_HISTORY, SCOPE_LENGTH } from '../src/engine.ts';
 import { Core } from '../src/wasm.ts';
 import { defaultRegisterState, exportRegisters, importRegisters, restoreSession, saveSession } from '../src/register-state.ts';
+import { DEFAULT_PREFERENCES, loadPreferences, savePreferences, scopeSamples } from '../src/preferences.ts';
 import { alignScope, scopeReference, scopeSample } from '../src/scope-align.ts';
-import { DEFAULT_CLOCK, DRUMS, KEY_NOTES, frequency, keyboardCode, noteRegisters, readFnum, VOICES } from '../src/opll.ts';
+import { DEFAULT_CLOCK, DRUMS, KEY_NOTES, frequency, keyboardCode, nearestNote, noteRegisters, readBlock, readFnum, VOICES } from '../src/opll.ts';
 import { parseVgm, readVgm } from '../src/vgm.ts';
 import { demoSong } from '../src/demo.ts';
+import { readOpllPresets } from '../scripts/read-opll-presets.mjs';
 
 const module = new WebAssembly.Module(readFileSync(new URL('../public/emu2413.wasm', import.meta.url)));
 const create = () => new Engine(new Core(module));
@@ -146,7 +148,7 @@ test('VGZ parsing preserves mixed-chip waits, loop offsets and VRC7 header flags
   assert.deepEqual([...song.events], [735, 0x10, 0x24, 1632, 0x20, 0x15]);
   assert.deepEqual(song.loop, { event: 0, sample: 735 });
   assert.equal(song.total, 1680);
-  assert.throws(() => parseVgm(fixture([0x51, 0x20]).buffer), /不完整/);
+  assert.throws(() => parseVgm(fixture([0x51, 0x20]).buffer), { key: 'vgmShortCommand' });
 });
 
 test('VGM applies writes on sample boundaries, pauses without advancing, and loops', () => {
@@ -270,9 +272,9 @@ test('register JSON preserves captured bytes and imports into the matching bank'
   capture.registers[0x20] = 0x15;
   const file = exportRegisters(capture);
   assert.deepEqual(importRegisters(file), capture);
-  assert.throws(() => importRegisters(file.replace('"VRC7"', '"YM2413"')), /地址数量/);
-  assert.throws(() => importRegisters(file.replace('"AA"', '"ZZ"')), /十六进制/);
-  assert.throws(() => importRegisters('{}'), /寄存器 JSON/);
+  assert.throws(() => importRegisters(file.replace('"VRC7"', '"YM2413"')), { key: 'registerCountError' });
+  assert.throws(() => importRegisters(file.replace('"AA"', '"ZZ"')), { key: 'registerByteError' });
+  assert.throws(() => importRegisters('{}'), { key: 'registerFormat' });
   engine.command({ kind: 'song', song: demoSong(), loop: true });
   engine.command({ kind: 'import', state: importRegisters(file) });
   assert.equal(engine.snapshot().transport, 'manual');
@@ -300,4 +302,75 @@ test('scope windows align successive phases at the center and fall back for sile
   assert.deepEqual(alignScope(new Float32Array(SCOPE_HISTORY), reference), {
     start: SCOPE_HISTORY - SCOPE_LENGTH, level: 0, triggered: false,
   });
+});
+
+test('application preferences restore independently and keep valid defaults', () => {
+  const values = new Map();
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+  assert.deepEqual(loadPreferences(storage), DEFAULT_PREFERENCES);
+  const custom = { gain: 0, a4: 415.5, scopeMs: 88, patchView: 'custom', language: 'zh-CN' };
+  savePreferences(storage, custom);
+  assert.deepEqual(loadPreferences(storage), custom);
+  assert.equal(restoreSession(storage).activeChip, 'YM2413');
+  savePreferences(storage, { ...custom, a4: -1, scopeMs: 1000, patchView: '?' });
+  assert.deepEqual(loadPreferences(storage), { ...DEFAULT_PREFERENCES, gain: 0, language: 'zh-CN' });
+});
+
+test('alternate A4 tunes new notes and labels original VGM pitches without retuning the song', () => {
+  const engine = create();
+  engine.command({ kind: 'note', id: 'A4', note: 69, down: true, preferred: 0, a4: 415 });
+  const pitch = () => frequency(readFnum(engine.registers, 0), readBlock(engine.registers, 0), engine.clock);
+  assert.ok(Math.abs(pitch() - 415) < 1);
+  assert.equal(nearestNote(pitch(), 415), 69);
+  const { fnum, block } = noteRegisters(69, DEFAULT_CLOCK);
+  const song = parseVgm(fixture([0x51, 0x10, fnum & 255, 0x51, 0x20, 16 | (block << 1) | (fnum >> 8), 0x62, 0x66]).buffer);
+  engine.command({ kind: 'song', song, loop: false });
+  engine.render(new Float32Array(1));
+  assert.ok(Math.abs(pitch() - 440) < 1);
+  assert.equal(nearestNote(pitch(), 415), 70);
+});
+
+test('resizing the scope preserves rendering and global mute only affects the mix', () => {
+  const engine = create();
+  assert.equal(scopeSamples(11.6), 512);
+  press(engine, 'V', 60);
+  const audio = new Float32Array(16384);
+  engine.render(audio);
+  assert.ok(max(audio) > 0);
+  for (const ms of [2, 100]) {
+    const length = scopeSamples(ms);
+    engine.command({ kind: 'scope-window', samples: length });
+    assert.equal(engine.snapshot().scopeFrames, 0);
+    engine.command({ kind: 'gain', gain: 0 });
+    engine.render(audio);
+    const snapshot = engine.snapshot();
+    assert.equal(max(audio), 0);
+    assert.equal(snapshot.scopeLength, length);
+    assert.equal(snapshot.scope.length, VOICES * length * 2);
+    assert.ok(max(snapshot.scope.slice(0, length * 2)) > 0);
+  }
+  const length = scopeSamples(100);
+  const waveform = Float32Array.from({ length: length * 2 }, (_, i) => Math.sin((i + 53) * 2 * Math.PI / 2697));
+  const alignment = alignScope(waveform, undefined, length);
+  assert.ok(alignment.triggered);
+  assert.ok(Math.abs(scopeSample(waveform, alignment.start + (length - 1) / 2) - alignment.level) < 1e-6);
+});
+
+test('the preset tables used by the inspector match the bundled WASM', () => {
+  const banks = readOpllPresets();
+  const render = (chip, instrument, patch = []) => {
+    const core = new Core(module);
+    core.reset(DEFAULT_CLOCK, chip);
+    patch.forEach((byte, address) => core.write(address, byte));
+    core.write(0x30, instrument << 4);
+    core.write(0x10, 0x80);
+    core.write(0x20, 0x17);
+    return Array.from({ length: 4 }, () => core.render(512).slice());
+  };
+  for (const [chip, instrument] of [['YM2413', 14], ['VRC7', 3]]) {
+    const rom = render(chip, instrument);
+    assert.ok(rom.some(frame => max(frame) > 0));
+    const bytes = banks[chip].slice(instrument * 8, (instrument + 1) * 8);
+    assert.deepEqual(render(chip, 0, bytes), rom);
+  }
 });

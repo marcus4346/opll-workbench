@@ -1,4 +1,5 @@
 import { CLOCK_MAX, CLOCK_MIN, DEFAULT_CLOCK, DEFAULT_PATCH, canonicalAddress, hex, registerAllowed, type Chip } from './opll.ts';
+import { WorkbenchError } from './messages.ts';
 
 export interface RegisterState {
   chip: Chip;
@@ -57,26 +58,26 @@ function isChip(value: unknown): value is Chip {
 }
 
 function parseByte(value: unknown) {
-  if (typeof value !== 'string' || !/^[0-9a-f]{2}$/i.test(value)) throw new Error('寄存器值必须是两位十六进制数');
+  if (typeof value !== 'string' || !/^[0-9a-f]{2}$/i.test(value)) throw new WorkbenchError('registerByteError');
   return Number.parseInt(value, 16);
 }
 
 function decodeRegisters(data: unknown): RegisterState {
-  if (!isRecord(data) || !isChip(data.chip)) throw new Error('未识别的芯片型号');
+  if (!isRecord(data) || !isChip(data.chip)) throw new WorkbenchError('registerChipError');
   const { chip, clock, registers, melodyRegisters } = data;
   if (typeof clock !== 'number' || !Number.isInteger(clock) || clock < CLOCK_MIN || clock > CLOCK_MAX) {
-    throw new Error('芯片主时钟超出范围');
+    throw new WorkbenchError('registerClockError');
   }
-  if (!isRecord(registers)) throw new Error('缺少寄存器数据');
+  if (!isRecord(registers)) throw new WorkbenchError('registerDataError');
   const addresses = canonicalRegisters(chip);
-  if (Object.keys(registers).length !== addresses.length) throw new Error('寄存器地址数量与芯片型号不符');
+  if (Object.keys(registers).length !== addresses.length) throw new WorkbenchError('registerCountError');
   const bytes = new Uint8Array(64);
   for (const address of addresses) bytes[address] = parseByte(registers['0x' + hex(address)]);
   let melody: Uint8Array | null = null;
   if (melodyRegisters !== undefined) {
     if (chip !== 'YM2413' || !(bytes[0x0e] & 32) || !Array.isArray(melodyRegisters) ||
         melodyRegisters.length !== RHYTHM_CHANNEL_REGISTERS.length) {
-      throw new Error('节奏模式的旋律通道备份无效');
+      throw new WorkbenchError('registerBackupError');
     }
     melody = Uint8Array.from(melodyRegisters, parseByte);
   }
@@ -88,9 +89,11 @@ export function exportRegisters(state: RegisterState) {
 }
 
 export function importRegisters(json: string) {
-  const value: unknown = JSON.parse(json);
+  let value: unknown;
+  try { value = JSON.parse(json); }
+  catch { throw new WorkbenchError('registerFormat'); }
   if (!isRecord(value) || value.format !== FILE_FORMAT || value.version !== 1) {
-    throw new Error('需要 OPLL Workbench 导出的寄存器 JSON');
+    throw new WorkbenchError('registerFormat');
   }
   return decodeRegisters(value);
 }

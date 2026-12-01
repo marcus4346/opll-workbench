@@ -3,22 +3,29 @@ import workletUrl from './worklet.ts?worker&url';
 import { layout } from './layout.ts';
 import {
   AUDIO_RATE, CLOCK_MAX, CLOCK_MIN, DRUMS, KEY_NOTES, PALETTE, UI_REFRESH_LIMIT, VOICES,
-  canonicalAddress, frequency, hex, keyboardCode, nearestNote, noteFrequency, noteName,
+  canonicalAddress, frequency, hex, keyboardCode, nearestNote, noteFrequency, noteName, noteRegisters,
   readBlock, readFnum, registerAllowed, type Chip,
 } from './opll.ts';
 import {
   CHANNEL_SHORTCUTS, FIELDS, OP_FIELDS, OP_SHORTCUTS, OP_SWITCHES, OP_SWITCH_LABELS,
-  bitField, instrumentName, isBulkField, operatorAddress, type AddressField, type Field,
+  bitField, isBulkField, operatorAddress, type AddressField, type Field,
 } from './fields.ts';
-import { SCOPE_HISTORY, type Command, type Snapshot } from './engine.ts';
+import type { Command, Snapshot } from './engine.ts';
 import {
-  defaultSession, exportRegisters, importRegisters, restoreSession, saveSession,
+  defaultSession, exportRegisters, importRegisters, restoreSession, saveSession, silence,
   type RegisterState, type SessionState,
 } from './register-state.ts';
 import { durationLabel, readVgm, type Song } from './vgm.ts';
 import { demoSong } from './demo.ts';
 import { drawEnvelope, drawScope } from './graphs.ts';
 import type { EnvelopeRequest, EnvelopeResult } from './envelope-worker.ts';
+import {
+  DEFAULT_PREFERENCES, loadPreferences, savePreferences, scopeSamples, type Preferences,
+} from './preferences.ts';
+import { errorText, instrumentName, localize, translate as t } from './i18n.ts';
+import { WorkbenchError, type MessageKey } from './messages.ts';
+
+declare const __EMU2413_PRESETS__: Record<Chip, number[]>;
 
 function get<T extends HTMLElement = HTMLElement>(selector: string): T {
   const element = document.querySelector<T>(selector);
@@ -33,11 +40,23 @@ function loadSession() {
   catch { return defaultSession(); }
 }
 
+function readPreferences() {
+  try { return loadPreferences(window.localStorage); }
+  catch { return { ...DEFAULT_PREFERENCES }; }
+}
+
+const preferences = readPreferences();
+function persistPreferences() {
+  try { savePreferences(window.localStorage, preferences); }
+  catch { /* Settings can still be used for this visit. */ }
+}
+
 function initialSnapshot(session: SessionState): Snapshot {
   const { chip, clock, registers } = session.banks[session.activeChip];
+  const scopeLength = scopeSamples(preferences.scopeMs);
   return {
     chip, clock, registers, revisions: new Uint32Array(64), drums: new Uint32Array(5),
-    envelopes: new Uint16Array(18).fill(127), scope: new Float32Array(VOICES * SCOPE_HISTORY),
+    envelopes: new Uint16Array(18).fill(127), scope: new Float32Array(VOICES * scopeLength * 2), scopeLength,
     scopeCursor: 0, scopeFrames: 0, scopeEpoch: 0, position: 0, transport: 'manual',
     drumLatches: registers[0x0e] & 31, settingsRevision: 0, session,
   };
@@ -58,6 +77,8 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) persi
 const audioStart = get<HTMLButtonElement>('#audio-start');
 const audioStatus = get('#audio-status');
 const notice = get('#notice');
+let audioStatusKey: MessageKey = 'audioIdle';
+let noticeMessage: (() => string) | undefined;
 let audio: AudioContext | undefined;
 let node: AudioWorkletNode | undefined;
 let starting: Promise<AudioWorkletNode> | undefined;
@@ -66,7 +87,7 @@ let modulePromise: Promise<WebAssembly.Module> | undefined;
 function getModule() {
   modulePromise ??= (async () => {
     const response = await fetch(import.meta.env.BASE_URL + 'emu2413.wasm');
-    if (!response.ok) throw new Error('无法读取 emu2413.wasm（HTTP ' + response.status + '）');
+    if (!response.ok) throw new WorkbenchError('wasmFetch', { status: response.status });
     return WebAssembly.compile(await response.arrayBuffer());
   })().catch(error => {
     modulePromise = undefined;
@@ -75,8 +96,14 @@ function getModule() {
   return modulePromise;
 }
 
-function say(message: string) {
-  notice.textContent = message;
+function setAudioStatus(key: MessageKey = audioStatusKey) {
+  audioStatusKey = key;
+  audioStatus.textContent = t(key);
+}
+
+function say(message?: () => string) {
+  noticeMessage = message;
+  notice.textContent = message?.() ?? '';
   notice.hidden = !message;
 }
 
@@ -91,13 +118,16 @@ function startAudio() {
   audio = new AudioContext({ sampleRate: AUDIO_RATE, latencyHint: 'interactive' });
   const context = audio;
   const resumed = context.resume();
-  audioStatus.textContent = '正在启动';
+  setAudioStatus('audioStarting');
   audioStart.disabled = true;
   starting = (async () => {
     const [module] = await Promise.all([getModule(), context.audioWorklet.addModule(workletUrl), resumed]);
     const processor = new AudioWorkletNode(context, 'opll-workbench', {
       numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1],
-      processorOptions: { module, session: state.session, imported: stagedImport },
+      processorOptions: {
+        module, session: state.session, imported: stagedImport,
+        gain: preferences.gain / 100, scopeLength: scopeSamples(preferences.scopeMs),
+      },
     });
     stagedImport = null;
     processor.port.onmessage = ({ data }: MessageEvent<Snapshot>) => receive(data);
@@ -108,23 +138,23 @@ function startAudio() {
       starting = undefined;
       audioStart.disabled = false;
       audioStart.hidden = false;
-      audioStatus.textContent = '音频错误';
+      setAudioStatus('audioError');
       get('#audio-dot').classList.remove('live');
-      say('音频处理停止。点击启用音频可重新启动。');
+      say(() => t('audioRestart'));
     };
     processor.connect(context.destination);
     node = processor;
     audioStart.hidden = true;
-    audioStatus.textContent = '音频已启用';
+    setAudioStatus('audioRunning');
     get('#audio-dot').classList.add('live');
-    say('');
+    say();
     return processor;
   })().catch(error => {
     starting = undefined;
     void context.close();
     audioStart.disabled = false;
-    audioStatus.textContent = '音频启动失败';
-    say(error instanceof Error ? error.message : String(error));
+    setAudioStatus('audioFailed');
+    say(() => t('errorDetail', { reason: errorText(error) }));
     throw error;
   });
   return starting;
@@ -146,7 +176,7 @@ let selected = 0;
 let operator = 0;
 let selectedRegister = 0;
 let activeSignature = '';
-let keyboardClock = 0;
+let keyboardSignature = '';
 const channelSelect = get('#channel-select');
 const drumButtons = all<HTMLButtonElement>('[data-drum]');
 const scopeTiles = all<HTMLButtonElement>('.scope-tile');
@@ -175,10 +205,19 @@ function activeVoices() {
   if (isRhythm()) return [0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13];
   return state.chip === 'VRC7' ? [0, 1, 2, 3, 4, 5] : [0, 1, 2, 3, 4, 5, 6, 7, 8];
 }
-function drumForSelection() { return DRUMS.find(drum => drum.voice === selected); }
+function drumForSelection() { return isRhythm() ? DRUMS.find(drum => drum.voice === selected) : undefined; }
 function channel() { return drumForSelection()?.channel ?? selected; }
+function drumName(code: (typeof DRUMS)[number]['code']) { return t('drum' + code as MessageKey); }
 function voiceName(voice: number) {
-  return voice < 9 ? 'CH ' + String(voice + 1).padStart(2, '0') : DRUMS[voice - 9].name;
+  return voice < 9 ? 'CH ' + String(voice + 1).padStart(2, '0') : drumName(DRUMS[voice - 9].code);
+}
+
+function selectedInstrument() { return state.registers[0x30 + channel()] >> 4; }
+
+function displayedRom() {
+  if (preferences.patchView === 'custom') return 0;
+  const drum = drumForSelection();
+  return drum ? drum.channel + 10 : selectedInstrument();
 }
 
 function bindSelect(select: HTMLSelectElement, commit: () => void) {
@@ -293,9 +332,10 @@ function addressFor(key: string, op?: number): AddressField | undefined {
 }
 
 function fieldVisible(key: string) { return !drumForSelection() || !['INST', 'SUS'].includes(key); }
+function patchField(key: string, op?: number) { return op !== undefined || key === 'TL' || key === 'FB'; }
 
 function updateField(key: string, op: number | undefined, value: number, delta = false) {
-  if (state.transport !== 'manual' || !fieldVisible(key)) return;
+  if (state.transport !== 'manual' || !fieldVisible(key) || (patchField(key, op) && displayedRom())) return;
   if (key === 'FNUM') send({ kind: 'fnum', channel: channel(), ...(delta ? { amount: value } : { value }) });
   else if (key === 'KEY') {
     const drum = drumForSelection();
@@ -309,27 +349,32 @@ function updateField(key: string, op: number | undefined, value: number, delta =
 }
 
 function refreshControls() {
+  const rom = displayedRom();
+  const romBytes = rom ? __EMU2413_PRESETS__[state.chip] : undefined;
   for (const control of controls) {
     const { field, operator: op, element, tip, badge, options, inputs, buttons, bulk } = control;
     const address = addressFor(field.key, op);
     const visible = fieldVisible(field.key);
-    const locked = state.transport !== 'manual';
+    const builtIn = romBytes && patchField(field.key, op);
+    const locked = state.transport !== 'manual' || Boolean(builtIn);
     const drumGate = field.key === 'KEY' && drumForSelection();
-    const data = address && drumGate && !locked ? state.drumLatches : address && state.registers[address.address];
+    const data = !address ? 0 : drumGate && !locked ? state.drumLatches :
+      builtIn ? romBytes[rom * 8 + address.address] : state.registers[address.address];
     const value = address ? ((data ?? 0) & address.mask) >> address.shift : readFnum(state.registers, channel());
     element.hidden = !visible;
     if (bulk) bulk.disabled = locked;
-    let registerTip = '0x' + hex(0x10 + channel()) + '[7:0] 与 0x' + hex(0x20 + channel()) + '[0]';
+    let registerTip = '0x' + hex(0x10 + channel()) + '[7:0] + 0x' + hex(0x20 + channel()) + '[0]';
     if (address) {
       const highest = 31 - Math.clz32(address.mask);
-      registerTip = '0x' + hex(address.address) + '[' + (highest === address.shift ? highest : highest + ':' + address.shift) + ']';
+      registerTip = builtIn ? t('romPatch') :
+        '0x' + hex(address.address) + '[' + (highest === address.shift ? highest : highest + ':' + address.shift) + ']';
     }
-    const description = drumGate ? drumGate.name + '的手动触发位。开关锁定触发位，鼓声按自身包络衰减。' : field.description;
+    const description = drumGate ? t('drumKeyTip', { name: drumName(drumGate.code) }) : t('tip.' + field.key as MessageKey);
     const fullTip = description + ' · ' + registerTip;
     if (tip.textContent !== fullTip) tip.textContent = fullTip;
     const shortcut = (op === undefined ? CHANNEL_SHORTCUTS : OP_SHORTCUTS).find(pair => pair[4] === field.key);
     const label = shortcut ? shortcut[2] + ' / ' + shortcut[3] : op !== undefined ? OP_SWITCH_LABELS[field.key] ?? '' : '';
-    const keyText = op === undefined || op === operator ? label : '';
+    const keyText = !builtIn && (op === undefined || op === operator) ? label : '';
     if (badge.textContent !== keyText) badge.textContent = keyText;
     inputs.forEach(input => {
       if (input.disabled !== locked) input.disabled = locked;
@@ -338,7 +383,7 @@ function refreshControls() {
       if (input.type === 'range') input.style.setProperty('--fill', (value / field.max * 100) + '%');
     });
     if (options) {
-      const bank = field.key === 'INST' ? state.chip : 'common';
+      const bank = field.key === 'INST' ? state.chip + ':' + preferences.language : 'common';
       if (options.dataset.bank !== bank) {
         options.replaceChildren(...Array.from({ length: field.max + 1 }, (_, index) =>
           new Option(index + ' · ' + (field.key === 'INST' ? instrumentName(state.chip, index) : field.options?.[index]), String(index))));
@@ -363,6 +408,8 @@ function selectVoice(voice: number) {
 }
 
 function selectOperator(value: number) {
+  const slot = preferences.patchView === 'channel' ? drumForSelection()?.slot : null;
+  if (slot != null && slot !== value) return;
   operator = value;
   requestRender();
 }
@@ -377,7 +424,7 @@ scopeTiles.forEach((tile, voice) => tile.addEventListener('click', () => selectV
 function renderMode() {
   const voices = activeVoices();
   if (!voices.includes(selected)) selected = voices[0];
-  const signature = voices.join(',');
+  const signature = voices.join(',') + ':' + preferences.language;
   if (signature !== activeSignature) {
     activeSignature = signature;
     channelSelect.replaceChildren(...voices.map(voice => {
@@ -390,16 +437,34 @@ function renderMode() {
       return button;
     }));
     scopeTiles.forEach((tile, voice) => { tile.hidden = !voices.includes(voice); });
-    get('#scope-summary').textContent = isRhythm() ? '6 路旋律 · 5 路打击乐' : voices.length + ' 路旋律';
+    get('#scope-summary').textContent = isRhythm() ? t('rhythmCount') : t('melodyCount', { count: voices.length });
   }
   for (const button of all<HTMLButtonElement>('[data-channel]')) button.setAttribute('aria-pressed', String(Number(button.dataset.channel) === selected));
   const hz = frequency(readFnum(state.registers, channel()), readBlock(state.registers, channel()), state.clock);
-  const note = nearestNote(hz);
-  const instrument = state.registers[0x30 + channel()] >> 4;
-  const instLabel = drumForSelection() ? ('共享 CH ' + (channel() + 1)) : instrumentName(state.chip, instrument);
+  const note = nearestNote(hz, preferences.a4);
+  const drum = drumForSelection();
+  const instLabel = drum ? t('sharedChannel', { channel: channel() + 1 }) : instrumentName(state.chip, selectedInstrument());
   get('#selected-summary').textContent = voiceName(selected) + ' · ' + instLabel +
     (note === null ? '' : ' · ' + noteName(note) + ' / ' + hz.toFixed(2) + ' Hz');
-  tabs.forEach(tab => tab.setAttribute('aria-pressed', String(Number(tab.dataset.selectOp) === operator)));
+  const rom = displayedRom();
+  const singleSlot = rom ? drum?.slot : null;
+  get('#patch-name').textContent = rom ? (drum ? drumName(drum.code) : instLabel) : t('customPatch');
+  get('#patch-source').textContent = rom ? t('romPatch') : '0x00–0x07';
+  get('#operators').classList.toggle('single-operator', singleSlot != null);
+  get('.shared-fields').hidden = singleSlot != null;
+  if (singleSlot != null) operator = singleSlot;
+  tabs.forEach(tab => {
+    const op = Number(tab.dataset.selectOp);
+    tab.closest<HTMLElement>('.operator')!.hidden = singleSlot != null && op !== singleSlot;
+    tab.setAttribute('aria-pressed', String(op === operator));
+    const role = op === 1 ? 'carrier' : 'modulator';
+    tab.querySelector<HTMLElement>('.op-name')!.textContent = singleSlot != null && drum ? drumName(drum.code) : t(role);
+    const tag = tab.parentElement!.querySelector<HTMLElement>('.slot-name')!;
+    tag.textContent = singleSlot != null ? (op === 1 ? 'C' : 'M') : '';
+    const canvas = tab.closest<HTMLElement>('.operator')!.querySelector('canvas')!;
+    if (singleSlot != null) canvas.setAttribute('aria-label', t('percussionEnvelope', { name: drumName(drum!.code) }));
+    else canvas.setAttribute('aria-label', t(op === 1 ? 'carrierEnvelope' : 'modulatorEnvelope'));
+  });
   const locked = state.transport !== 'manual';
   all<HTMLButtonElement>('[data-chip]').forEach(button => {
     button.setAttribute('aria-pressed', String(button.dataset.chip === state.chip));
@@ -421,13 +486,14 @@ const activePitches = new Map<number, number[]>();
 const drumKeys = new Map<string, number>(DRUMS.map(drum => [drum.keyboard, drum.voice]));
 
 function buildKeyboard() {
-  if (keyboardClock === state.clock) return;
-  keyboardClock = state.clock;
+  const signature = state.clock + ':' + preferences.a4;
+  if (keyboardSignature === signature) return;
+  keyboardSignature = signature;
   piano.clear();
   keyboard.replaceChildren();
   const limit = frequency(511, 7, state.clock);
   let white = 0;
-  for (let note = 12; noteFrequency(note) <= limit; note++) {
+  for (let note = 12; noteFrequency(note, preferences.a4) <= limit; note++) {
     const pitch = noteName(note);
     const black = pitch.includes('♯');
     const key = document.createElement('button');
@@ -461,7 +527,7 @@ function renderPerformance(timestamp: number) {
   for (const voice of activeVoices()) {
     const key = state.registers[0x20 + voice];
     if (voice >= 9 || !(key & 16)) continue;
-    const note = nearestNote(frequency(readFnum(state.registers, voice), readBlock(state.registers, voice), state.clock));
+    const note = nearestNote(frequency(readFnum(state.registers, voice), readBlock(state.registers, voice), state.clock), preferences.a4);
     if (note === null) continue;
     const voices = pitches.get(note) ?? [];
     voices.push(voice);
@@ -533,9 +599,7 @@ const groupStyle: Record<string, string> = {
   AR: 'attack', DR: 'decay', SL: 'sustain', RR: 'release', AM: 'gate', PM: 'gate', EG: 'gate', KSR: 'gate',
   RHYTHM: 'gate', BD: 'attack', HH: 'decay', SD: 'sustain', TOM: 'release', CYM: 'instrument', TEST: 'release',
 };
-const testDescriptions = [
-  '将包络衰减置零', '复位振幅和音高 LFO', '持续复位相位发生器', '加快内部 LFO',
-];
+const testDescriptions = ['test0', 'test1', 'test2', 'test3'] as const;
 let registerLayout = '';
 
 function renderRegisters(timestamp: number) {
@@ -555,7 +619,7 @@ function renderRegisters(timestamp: number) {
     const alias = valid && address !== effective;
     row.classList.toggle('reserved', !valid);
     row.classList.toggle('alias', alias);
-    const addrTitle = alias ? '0x' + hex(address) + ' → 0x' + hex(effective) : '0x' + hex(address) + (valid ? '' : ' · 保留地址');
+    const addrTitle = alias ? '0x' + hex(address) + ' → 0x' + hex(effective) : '0x' + hex(address) + (valid ? '' : ' · ' + t('reservedAddress'));
     if (label.title !== addrTitle) label.title = addrTitle;
     const hexValue = valid ? hex(value) : '—';
     if (entry.value.textContent !== hexValue) entry.value.textContent = hexValue;
@@ -569,7 +633,7 @@ function renderRegisters(timestamp: number) {
       }
       const group = valid ? fieldGroup(effective, bit) : '';
       const family = group.replace(/[0-9]+$/, '');
-      const shortName = group ? bitLabel(effective, group) : '保留';
+      const shortName = group ? bitLabel(effective, group) : t('reservedBit');
       const link = !group || family === 'FNUM' ? group : group + '-' + effective + (group === 'WAVE' ? '-' + bit : '');
       button.dataset.group = link;
       button.dataset.color = groupStyle[family] ?? '';
@@ -577,7 +641,7 @@ function renderRegisters(timestamp: number) {
       if (group) button.setAttribute('aria-pressed', String(next === '1'));
       else button.removeAttribute('aria-pressed');
       const title = addrTitle + ' · bit ' + bit + ' · ' + shortName +
-        (family === 'TEST' ? ' · ' + testDescriptions[bit] : '');
+        (family === 'TEST' ? ' · ' + t(testDescriptions[bit]) : '');
       if (button.title !== title) {
         button.title = title;
         button.setAttribute('aria-label', title);
@@ -611,9 +675,11 @@ rawForm.addEventListener('submit', event => {
 });
 const registerImport = get<HTMLInputElement>('#register-import');
 const registerFileStatus = get('#register-file-status');
+let registerMessage: (() => string) | undefined;
 
-function showRegisterStatus(message: string, error = false) {
-  registerFileStatus.textContent = message;
+function showRegisterStatus(message: () => string, error = false) {
+  registerMessage = message;
+  registerFileStatus.textContent = message();
   registerFileStatus.hidden = false;
   registerFileStatus.classList.toggle('error', error);
 }
@@ -636,9 +702,9 @@ registerImport.addEventListener('change', async () => {
     } else {
       send({ kind: 'import', state: imported });
     }
-    showRegisterStatus('已导入 ' + imported.chip + ' 寄存器');
+    showRegisterStatus(() => t('importedRegisters', { chip: imported.chip }));
   } catch (error) {
-    showRegisterStatus(error instanceof Error ? '导入失败 · ' + error.message : '导入失败', true);
+    showRegisterStatus(() => t('importFailed', { reason: errorText(error) }), true);
   }
 });
 get('#register-export').addEventListener('click', () => {
@@ -677,6 +743,8 @@ let busyEnvelope = false;
 let envelopeResult: EnvelopeResult | undefined;
 let renderedEnvelopeId: number | undefined;
 let song: Song | undefined;
+let demoLoaded = false;
+let songLoadError: (() => string) | undefined;
 
 envelopeWorker.onmessage = ({ data }: MessageEvent<EnvelopeResult>) => {
   busyEnvelope = false;
@@ -686,7 +754,7 @@ envelopeWorker.onmessage = ({ data }: MessageEvent<EnvelopeResult>) => {
 };
 envelopeWorker.onerror = () => {
   busyEnvelope = false;
-  say('自定义音色的包络预览发生错误。');
+  say(() => t('envelopeError'));
 };
 
 function runEnvelope() {
@@ -704,20 +772,25 @@ function runEnvelope() {
       busyEnvelope = false;
       waitingEnvelope = undefined;
       lastEnvelope = '';
-      say(error instanceof Error ? error.message : String(error));
+      say(() => t('errorDetail', { reason: errorText(error) }));
     }
   }, state.transport === 'playing' ? 80 : 14);
 }
 
 function requestEnvelope() {
-  const patch = Array.from(state.registers.slice(0, 8));
-  const pitch = { fnum: readFnum(state.registers, channel()), block: readBlock(state.registers, channel()) };
+  const rom = displayedRom();
+  const drum = rom ? drumForSelection() : undefined;
+  const sound: EnvelopeRequest['sound'] = drum ? { kind: 'drum', channel: drum.channel, mask: 1 << drum.bit } :
+    rom ? { kind: 'preset', instrument: rom } : { kind: 'custom', patch: Array.from(state.registers.slice(0, 8)) };
+  const fnum = readFnum(state.registers, channel());
+  const pitch = fnum || drum ? { fnum, block: readBlock(state.registers, channel()) }
+    : noteRegisters(60, state.clock, preferences.a4);
   const gateMs = Number(rangeGate.value);
   const flags = state.registers[0x20 + channel()] & 32;
-  const key = [state.chip, state.clock, flags, pitch.fnum, pitch.block, gateMs, ...patch].join(',');
+  const key = JSON.stringify([state.chip, state.clock, flags, pitch.fnum, pitch.block, gateMs, sound]);
   if (key === lastEnvelope) return;
   lastEnvelope = key;
-  waitingEnvelope = { id: ++envelopeId, patch, clock: state.clock, chip: state.chip, ...pitch, flags, gateMs };
+  waitingEnvelope = { id: ++envelopeId, sound, clock: state.clock, chip: state.chip, ...pitch, flags, gateMs };
   runEnvelope();
 }
 bindSelect(rangeGate, requestEnvelope);
@@ -738,7 +811,7 @@ function renderGraphs(force = false) {
       if (name) instrument.title = name;
     }
     const hz = voice < 9 && gate ? frequency(readFnum(state.registers, voice), readBlock(state.registers, voice), state.clock) : 0;
-    const note = nearestNote(hz);
+    const note = nearestNote(hz, preferences.a4);
     tag.textContent = voice >= 9 ? (gate ? 'ON' : '') : note !== null ? noteName(note) : '';
   }
   if (force || renderedEnvelopeId !== envelopeResult?.id) {
@@ -748,12 +821,17 @@ function renderGraphs(force = false) {
       drawEnvelope(canvas, op === 0 ? envelopeResult?.mod : envelopeResult?.car, envelopeResult?.gateMs ?? 0, op);
     });
   }
-  const states = ['起音', '衰减', '维持', '释放', '阻尼', '等待'];
+  const states = ['egAttack', 'egDecay', 'egSustain', 'egRelease', 'egDamp', 'egIdle'] as const;
+  const previewOnly = preferences.patchView === 'custom' && (drumForSelection() || selectedInstrument() !== 0);
   all<HTMLElement>('[data-eg]').forEach(element => {
+    if (previewOnly) {
+      element.textContent = t('previewOnly');
+      return;
+    }
     const op = Number(element.dataset.eg);
     const word = state.envelopes[channel() * 2 + op];
     const attenuation = word & 127;
-    const label = attenuation === 127 ? '静音' : states[word >> 8] ?? '松键';
+    const label = t(attenuation === 127 ? 'egSilent' : states[word >> 8] ?? 'egRelease');
     element.textContent = label + ' · ' + attenuation;
   });
 }
@@ -763,12 +841,18 @@ const loop = get<HTMLInputElement>('#loop');
 const play = get<HTMLButtonElement>('#play');
 const stop = get<HTMLButtonElement>('#stop');
 const position = get<HTMLProgressElement>('#position');
-function loadSong(loaded: Song) {
+function updateSongLabels() {
+  get('#song-name').textContent = song ? (demoLoaded ? t('demoTitle') : song.name) : t('vgmPrompt');
+  get('#song-status').textContent = songLoadError?.() ?? (song
+    ? [song.chip, song.otherChips ? t('onlyOpll') : '', song.dual ? t('firstOpll') : ''].filter(Boolean).join(' · ')
+    : '');
+}
+function loadSong(loaded: Song, demo = false) {
   if (state.transport !== 'manual') send({ kind: 'song-stop' });
   song = loaded;
-  get('#song-name').textContent = loaded.name;
-  get('#song-status').textContent = loaded.chip + (loaded.otherChips ? ' · 仅播放 OPLL 声部' : '') +
-    (loaded.dual ? ' · 播放第 1 颗 OPLL' : '');
+  demoLoaded = demo;
+  songLoadError = undefined;
+  updateSongLabels();
   loop.checked = Boolean(loaded.loop);
   loop.disabled = !loaded.loop;
   renderPlayer();
@@ -777,10 +861,13 @@ file.addEventListener('change', async () => {
   const chosen = file.files?.[0];
   if (!chosen) return;
   try { loadSong(await readVgm(chosen, chosen.name)); }
-  catch (error) { get('#song-status').textContent = error instanceof Error ? error.message : String(error); }
+  catch (error) {
+    songLoadError = () => errorText(error);
+    updateSongLabels();
+  }
   file.value = '';
 });
-get('#demo').addEventListener('click', () => loadSong(demoSong()));
+get('#demo').addEventListener('click', () => loadSong(demoSong(), true));
 play.addEventListener('click', () => {
   if (state.transport === 'playing' || state.transport === 'paused') send({ kind: 'song-toggle' });
   else if (song) send({ kind: 'song', song, loop: loop.checked });
@@ -792,7 +879,7 @@ loop.addEventListener('change', () => {
 function renderPlayer() {
   play.disabled = !song;
   stop.disabled = state.transport === 'manual';
-  play.textContent = state.transport === 'playing' ? '暂停' : state.transport === 'ended' ? '重播' : '播放';
+  play.textContent = t(state.transport === 'playing' ? 'pause' : state.transport === 'ended' ? 'replay' : 'play');
   position.max = Math.max(1, song?.total ?? 0);
   position.value = state.position;
   get('#elapsed').textContent = durationLabel(state.position);
@@ -801,25 +888,123 @@ function renderPlayer() {
 
 all<HTMLButtonElement>('[data-chip]').forEach(button => button.addEventListener('click', () => {
   const chip = button.dataset.chip as Chip;
-  if (chip !== state.chip) send({ kind: 'configure', chip });
+  if (chip === state.chip || state.transport !== 'manual') return;
+  if (node || starting) {
+    send({ kind: 'configure', chip });
+    return;
+  }
+  const banks = { ...state.session.banks, [chip]: silence(state.session.banks[chip]) };
+  state = initialSnapshot({ activeChip: chip, banks });
+  stagedImport = null;
+  persist();
+  requestRender(true);
 }));
 all<HTMLButtonElement>('[data-mode]').forEach(button => button.addEventListener('click', () => {
   send({ kind: 'mode', rhythm: button.dataset.mode === 'rhythm' });
 }));
+const settings = get<HTMLDetailsElement>('.settings');
+document.addEventListener('click', event => {
+  if (settings.open && event.target instanceof Node && !settings.contains(event.target)) settings.open = false;
+});
+
 get<HTMLInputElement>('#clock').addEventListener('change', event => {
   const input = event.currentTarget as HTMLInputElement;
   if (!input.checkValidity() || !Number.isFinite(input.valueAsNumber)) {
     input.value = String(state.clock);
-    say('主时钟范围 ' + CLOCK_MIN + '–' + CLOCK_MAX + ' Hz');
+    say(() => t('clockRange', { min: CLOCK_MIN, max: CLOCK_MAX }));
     return;
   }
   if (input.valueAsNumber !== state.clock) send({ kind: 'configure', chip: state.chip, clock: input.valueAsNumber });
 });
-get<HTMLInputElement>('#gain').addEventListener('input', event => {
-  const input = event.currentTarget as HTMLInputElement;
-  get('#gain-val').textContent = input.value + '%';
-  send({ kind: 'gain', gain: input.valueAsNumber / 100 });
+const gainInput = get<HTMLInputElement>('#gain');
+const gainOutput = get('#gain-val');
+function renderGain() {
+  const percent = gainInput.value + '%';
+  gainOutput.textContent = percent;
+  gainInput.style.setProperty('--fill', percent);
+}
+
+gainInput.value = String(preferences.gain);
+renderGain();
+gainInput.addEventListener('input', () => {
+  preferences.gain = gainInput.valueAsNumber;
+  renderGain();
+  node?.port.postMessage({ kind: 'gain', gain: preferences.gain / 100 } satisfies Command);
 });
+gainInput.addEventListener('change', persistPreferences);
+
+const languageSelect = get<HTMLSelectElement>('#app-language');
+languageSelect.value = preferences.language;
+bindSelect(languageSelect, () => {
+  preferences.language = languageSelect.value === 'zh-CN' ? 'zh-CN' : 'en';
+  persistPreferences();
+  applyLanguage();
+});
+
+const patchViewSelect = get<HTMLSelectElement>('#patch-view');
+patchViewSelect.value = preferences.patchView;
+bindSelect(patchViewSelect, () => {
+  preferences.patchView = patchViewSelect.value === 'custom' ? 'custom' : 'channel';
+  persistPreferences();
+  requestRender(true);
+});
+
+function setScopeTimebase() {
+  get('#scope-timebase').textContent = preferences.scopeMs + ' ms';
+}
+
+function bindNumericPreference(input: HTMLInputElement, key: 'a4' | 'scopeMs', errorKey: 'a4Range' | 'scopeRange') {
+  input.value = String(preferences[key]);
+  const commit = () => {
+    const value = input.valueAsNumber;
+    if (!input.checkValidity() || !Number.isFinite(value)) {
+      input.value = String(preferences[key]);
+      say(() => t(errorKey, { min: input.min, max: input.max }));
+      return;
+    }
+    if (preferences[key] === value) return;
+    preferences[key] = value;
+    persistPreferences();
+    if (key === 'scopeMs') {
+      setScopeTimebase();
+      const scopeLength = scopeSamples(value);
+      if (node) node.port.postMessage({ kind: 'scope-window', samples: scopeLength } satisfies Command);
+      else {
+        state = {
+          ...state, scopeLength, scope: new Float32Array(VOICES * scopeLength * 2),
+          scopeCursor: 0, scopeFrames: 0, scopeEpoch: state.scopeEpoch + 1,
+        };
+      }
+    }
+    requestRender(true);
+  };
+  input.addEventListener('change', commit);
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      commit();
+      input.blur();
+    }
+  });
+}
+bindNumericPreference(get<HTMLInputElement>('#a4'), 'a4', 'a4Range');
+bindNumericPreference(get<HTMLInputElement>('#scope-window'), 'scopeMs', 'scopeRange');
+
+function applyLanguage() {
+  localize(preferences.language);
+  setAudioStatus();
+  say(noticeMessage);
+  if (registerMessage) registerFileStatus.textContent = registerMessage();
+  updateSongLabels();
+  controls.forEach(({ field, bulk }) => {
+    if (!bulk) return;
+    const label = t('applyField', { name: t('field.' + field.key as MessageKey) });
+    bulk.title = label;
+    bulk.setAttribute('aria-label', label);
+  });
+  requestRender(true);
+}
+
 get('#reset').addEventListener('click', () => send({ kind: 'reset' }));
 
 const held = new Map<string, Command>();
@@ -838,7 +1023,7 @@ function pressNote(id: string, note: number) {
   if (held.has(id) || state.transport !== 'manual') return;
   const preferred = selected < 9 ? selected : 0;
   held.set(id, { kind: 'note', id, note, down: false, preferred });
-  send({ kind: 'note', id, note, down: true, preferred });
+  send({ kind: 'note', id, note, down: true, preferred, a4: preferences.a4 });
 }
 function pressDrum(id: string, voice: number) {
   if (held.has(id) || !isRhythm() || state.transport !== 'manual') return;
@@ -925,7 +1110,7 @@ window.addEventListener('keydown', event => {
     event.preventDefault();
     if (event.repeat) return;
     if (code === 'Insert') selectOperator(1 - operator);
-    else {
+    else if (!displayedRom()) {
       const field = operatorAddress(key, operator);
       send({ kind: 'toggle', address: field.address, mask: field.mask });
     }
@@ -967,8 +1152,10 @@ function receive(snapshot: Snapshot) {
   snapshot.drums.forEach((count, index) => { if (count !== state.drums[index]) drumGlow[index] = now + 110; });
   snapshot.revisions.forEach((count, address) => { if (count !== state.revisions[address]) rowGlow[address] = now + 160; });
   const shouldSave = snapshot.settingsRevision !== state.settingsRevision;
+  const chipChanged = snapshot.session.activeChip !== state.session.activeChip;
   state = snapshot;
-  if (shouldSave) {
+  if (chipChanged) persist();
+  else if (shouldSave) {
     window.clearTimeout(saveTimer);
     saveTimer = window.setTimeout(persist, 220);
   }
@@ -985,4 +1172,5 @@ function render(force = false) {
   requestEnvelope();
 }
 window.addEventListener('resize', () => requestRender(true));
-requestRender(true);
+setScopeTimebase();
+applyLanguage();

@@ -10,7 +10,10 @@ declare class AudioWorkletProcessor {
 }
 declare function registerProcessor(name: string, processor: typeof AudioWorkletProcessor): void;
 type WorkletOptions = {
-  processorOptions: { module: WebAssembly.Module; session: SessionState; imported: RegisterState | null };
+  processorOptions: {
+    module: WebAssembly.Module; session: SessionState; imported: RegisterState | null;
+    gain: number; scopeLength: number;
+  };
 };
 
 class SynthesisProcessor extends AudioWorkletProcessor {
@@ -19,8 +22,10 @@ class SynthesisProcessor extends AudioWorkletProcessor {
 
   constructor(options: WorkletOptions) {
     super();
-    const { module, session, imported } = options.processorOptions;
+    const { module, session, imported, gain, scopeLength } = options.processorOptions;
     this.engine = new Engine(new Core(module), session);
+    this.engine.command({ kind: 'gain', gain });
+    this.engine.command({ kind: 'scope-window', samples: scopeLength });
     if (imported) this.engine.command({ kind: 'import', state: imported });
     this.port.onmessage = ({ data }: MessageEvent<Command>) => this.engine.command(data);
     this.sendSnapshot();

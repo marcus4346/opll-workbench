@@ -1,8 +1,7 @@
-import { SCOPE_LENGTH } from './engine.ts';
+import { DEFAULT_SCOPE_SAMPLES } from './preferences.ts';
 
-const WINDOW_MIDDLE = (SCOPE_LENGTH - 1) / 2;
 const REFERENCE_SIZE = 48;
-const REFERENCE_STEP = (SCOPE_LENGTH - 1) / (REFERENCE_SIZE - 1);
+const MAX_COMPARISONS = 128;
 
 export interface ScopeAlignment {
   start: number;
@@ -16,13 +15,15 @@ export function scopeSample(samples: Float32Array, index: number) {
   return samples[left] + fraction * ((samples[left + 1] ?? samples[left]) - samples[left]);
 }
 
-export function scopeReference(samples: Float32Array, alignment: ScopeAlignment) {
+export function scopeReference(samples: Float32Array, alignment: ScopeAlignment, length = DEFAULT_SCOPE_SAMPLES) {
+  const step = (length - 1) / (REFERENCE_SIZE - 1);
   return Float32Array.from({ length: REFERENCE_SIZE }, (_, index) =>
-    scopeSample(samples, alignment.start + index * REFERENCE_STEP) - alignment.level);
+    scopeSample(samples, alignment.start + index * step) - alignment.level);
 }
 
-export function alignScope(samples: Float32Array, previous?: Float32Array): ScopeAlignment {
-  const newest = Math.max(0, samples.length - SCOPE_LENGTH);
+export function alignScope(samples: Float32Array, previous?: Float32Array, length = DEFAULT_SCOPE_SAMPLES): ScopeAlignment {
+  const middle = (length - 1) / 2;
+  const newest = Math.max(0, samples.length - length);
   let total = 0;
   let minimum = Infinity;
   let maximum = -Infinity;
@@ -41,22 +42,30 @@ export function alignScope(samples: Float32Array, previous?: Float32Array): Scop
   let bestScore = -Infinity;
   let bestMatch = 0;
   let bestStart = newest;
+  const minimumSlope = range * 0.004 * Math.min(1, DEFAULT_SCOPE_SAMPLES / length);
 
-  // A candidate must have room for a full, centered 512-sample window.
-  for (let index = Math.floor(WINDOW_MIDDLE); index < samples.length - Math.floor(WINDOW_MIDDLE) - 1; index++) {
+  const candidates: { start: number; slope: number }[] = [];
+  for (let index = Math.floor(middle); index < samples.length - Math.floor(middle) - 1; index++) {
     const left = samples[index];
     const right = samples[index + 1];
     const slope = right - left;
-    if (left > level || right <= level || slope < range * 0.004) continue;
-    const start = index + (level - left) / slope - WINDOW_MIDDLE;
+    if (left > level || right <= level || slope < minimumSlope) continue;
+    const start = index + (level - left) / slope - middle;
     if (start < 0 || start > newest) continue;
+    candidates.push({ start, slope });
+  }
 
+  // Sample dense groups of crossings evenly to bound the cost for wide, noisy traces.
+  const stride = reference ? Math.max(1, Math.ceil(candidates.length / MAX_COMPARISONS)) : 1;
+  const step = (length - 1) / (REFERENCE_SIZE - 1);
+  for (let index = candidates.length - 1; index >= 0; index -= stride) {
+    const { start, slope } = candidates[index];
     let match = slope / range;
     if (reference) {
       let dot = 0;
       let energy = 0;
       for (let tap = 0; tap < reference.length; tap++) {
-        const value = scopeSample(samples, start + tap * REFERENCE_STEP) - level;
+        const value = scopeSample(samples, start + tap * step) - level;
         dot += value * reference[tap];
         energy += value * value;
       }

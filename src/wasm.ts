@@ -1,4 +1,5 @@
 import { AUDIO_RATE, VOICES, type Chip } from './opll.ts';
+import { WorkbenchError } from './messages.ts';
 
 interface CoreExports {
   memory: WebAssembly.Memory;
@@ -27,7 +28,7 @@ export class Core {
   reset(clock: number, chip: Chip) {
     if (this.handle) this.wasm.workbench_delete(this.handle);
     this.handle = this.wasm.workbench_new(clock, AUDIO_RATE, chip === 'VRC7' ? 1 : 0);
-    if (!this.handle) throw new Error('无法初始化 emu2413');
+    if (!this.handle) throw new WorkbenchError('wasmInit');
     if (this.samples.buffer !== this.wasm.memory.buffer) {
       this.samples = new Float32Array(this.wasm.memory.buffer, this.bufferOffset, this.samples.length);
     }
