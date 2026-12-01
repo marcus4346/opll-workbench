@@ -42,6 +42,21 @@ interface ScopeView {
 }
 const scopeViews = new WeakMap<HTMLCanvasElement, ScopeView>();
 
+function plotExtrema(values: Float32Array | Uint8Array, last: number, stride: number, point: (index: number) => void) {
+  for (let start = 1; start < last; start += stride) {
+    let low = start;
+    let high = start;
+    const end = Math.min(last, start + stride);
+    for (let index = start + 1; index < end; index++) {
+      if (values[index] < values[low]) low = index;
+      if (values[index] > values[high]) high = index;
+    }
+    point(Math.min(low, high));
+    if (low !== high) point(Math.max(low, high));
+  }
+  point(last);
+}
+
 function updateScope(canvas: HTMLCanvasElement, state: Snapshot, voice: number) {
   let view = scopeViews.get(canvas);
   const length = state.scopeLength;
@@ -95,45 +110,36 @@ export function drawScope(canvas: HTMLCanvasElement, state: Snapshot, voice: num
   };
   const stride = Math.max(1, Math.ceil(samples.length / 600));
   ctx.moveTo(0, height / 2 - samples[0] * factor);
-  for (let start = 1; start < last; start += stride) {
-    let low = start;
-    let high = start;
-    for (let index = start + 1; index < Math.min(last, start + stride); index++) {
-      if (samples[index] < samples[low]) low = index;
-      if (samples[index] > samples[high]) high = index;
-    }
-    drawPoint(Math.min(low, high));
-    if (low !== high) drawPoint(Math.max(low, high));
-  }
-  drawPoint(last);
+  plotExtrema(samples, last, stride, drawPoint);
   ctx.stroke();
   ctx.globalAlpha = 1;
 }
 
-export function drawEnvelope(canvas: HTMLCanvasElement, values: Uint8Array | undefined, gate: number, operator: number) {
+export function drawEnvelope(canvas: HTMLCanvasElement, values: Uint8Array | undefined, gate: number, axis: number, operator: number) {
   const graph = prepare(canvas, 4, 8);
   if (!graph || !values?.length) return;
   const { ctx, width, height } = graph;
-  const releaseX = width * gate / values.length;
-  ctx.strokeStyle = '#778c8c';
-  ctx.setLineDash([3, 4]);
-  ctx.beginPath();
-  ctx.moveTo(releaseX, 0); ctx.lineTo(releaseX, height);
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  ctx.beginPath();
-  for (let index = 0; index < values.length; index++) {
-    const x = width * index / (values.length - 1);
-    const y = 4 + values[index] / 127 * (height - 8);
-    if (index === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
+  if (gate <= axis) {
+    const releaseX = Math.min(width - 0.5, width * gate / axis);
+    ctx.strokeStyle = '#778c8c';
+    ctx.setLineDash([3, 4]);
+    ctx.beginPath();
+    ctx.moveTo(releaseX, 0); ctx.lineTo(releaseX, height);
+    ctx.stroke();
+    ctx.setLineDash([]);
   }
+
+  const last = Math.min(axis, values.length - 1);
+  const x = (index: number) => width * index / axis;
+  const y = (index: number) => 4 + values[index] / 127 * (height - 8);
+  ctx.beginPath();
+  ctx.moveTo(0, y(0));
+  plotExtrema(values, last, Math.max(1, Math.ceil(last / width)), index => ctx.lineTo(x(index), y(index)));
   const color = operator === 0 ? '#81e4bc' : '#80bdf9';
   ctx.lineWidth = 1.6;
   ctx.strokeStyle = color;
   ctx.stroke();
-  ctx.lineTo(width, height); ctx.lineTo(0, height); ctx.closePath();
+  ctx.lineTo(x(last), height); ctx.lineTo(0, height); ctx.closePath();
   const shade = ctx.createLinearGradient(0, 0, 0, height);
   shade.addColorStop(0, color + '34');
   shade.addColorStop(1, color + '03');

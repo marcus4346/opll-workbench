@@ -2,6 +2,7 @@ import { DRUMS, hex, PALETTE, VOICES } from './opll.ts';
 import { FIELDS, OP_FIELDS, isBulkField, type Field } from './fields.ts';
 import type { MessageKey } from './messages.ts';
 import { A4_MIN, A4_MAX, SCOPE_MIN_MS, SCOPE_MAX_MS } from './preferences.ts';
+import { ENVELOPE_HOLD_MAX_MS, ENVELOPE_AXIS_MAX_MS } from './envelope.ts';
 
 const text = (key: MessageKey) => '<span data-i18n="' + key + '"></span>';
 
@@ -43,6 +44,7 @@ const operator = (index: number, title: 'carrier' | 'modulator') =>
   '<div class="op-heading"><button type="button" class="op-select" data-select-op="' + index + '" aria-pressed="' + (index === 0) +
   '"><span class="op-dot"></span><span class="op-name"></span></button><span class="slot-name"></span></div>' +
   '<div class="adsr"><canvas data-adsr="' + index + '" data-i18n-label="' + title + 'Envelope"></canvas></div>' +
+  '<div class="adsr-axis" aria-hidden="true"><span>0 ms</span><span data-envelope-axis></span></div>' +
   '<div class="adsr-label">' + text('attenuation') + '<span data-eg="' + index + '"></span></div>' +
   '<div class="envelope-fields">' + OP_FIELDS.slice(0, 4).map(field => fieldMarkup(field, index)).join('') + '</div>' +
   '<div class="op-options">' + OP_FIELDS.slice(4, 7).map(field => fieldMarkup(field, index)).join('') + '</div>' +
@@ -122,9 +124,14 @@ export const layout = `
       <div class="panel-heading"><div><h2 data-i18n="synth"></h2><p id="selected-summary"></p></div><button type="button" id="reset" class="quiet" data-i18n="resetChip"></button></div>
       <div class="channel-select" id="channel-select" data-i18n-label="selectedChannel"></div>
       <div class="channel-controls">${topFields}</div>
-      <div class="patch-heading"><h3><span id="patch-name"></span> <span class="patch-id" id="patch-source"></span></h3><label for="envelope-gate">${text('previewGate')} <select id="envelope-gate">
-        <option value="160">160 ms</option><option value="350" selected>350 ms</option><option value="700">700 ms</option>
-      </select></label></div>
+      <div class="patch-heading">
+        <h3><span id="patch-name"></span> <span class="patch-id" id="patch-source"></span></h3>
+        <div class="envelope-controls">
+          <label for="envelope-gate">${text('previewGate')} <input id="envelope-gate" class="number" type="number" min="1" max="${ENVELOPE_HOLD_MAX_MS}" step="1"></label>
+          <label for="envelope-axis">${text('envelopeAxis')} <input id="envelope-axis" class="number" type="number" min="1" max="${ENVELOPE_AXIS_MAX_MS}" step="1"></label>
+        </div>
+      </div>
+      <p class="envelope-limit" id="envelope-limit" data-i18n="envelopeLimited" hidden></p>
       <div class="shared-fields">${sharedFields}</div>
       <div class="operators" id="operators">${operator(1, 'carrier')}${operator(0, 'modulator')}</div>
     </section>

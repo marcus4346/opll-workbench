@@ -7,10 +7,11 @@ import { Core } from '../src/wasm.ts';
 import { defaultRegisterState, exportRegisters, importRegisters, restoreSession, saveSession } from '../src/register-state.ts';
 import { DEFAULT_PREFERENCES, loadPreferences, savePreferences, scopeSamples } from '../src/preferences.ts';
 import { alignScope, scopeReference, scopeSample } from '../src/scope-align.ts';
-import { DEFAULT_CLOCK, DRUMS, KEY_NOTES, frequency, keyboardCode, nearestNote, noteRegisters, readBlock, readFnum, VOICES } from '../src/opll.ts';
+import { DEFAULT_CLOCK, DEFAULT_PATCH, DRUMS, KEY_NOTES, frequency, keyboardCode, nearestNote, noteRegisters, readBlock, readFnum, VOICES } from '../src/opll.ts';
 import { parseVgm, readVgm } from '../src/vgm.ts';
 import { demoSong } from '../src/demo.ts';
 import { readOpllPresets } from '../scripts/read-opll-presets.mjs';
+import { previewEnvelope } from '../src/envelope.ts';
 
 const module = new WebAssembly.Module(readFileSync(new URL('../public/emu2413.wasm', import.meta.url)));
 const create = () => new Engine(new Core(module));
@@ -308,12 +309,14 @@ test('application preferences restore independently and keep valid defaults', ()
   const values = new Map();
   const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
   assert.deepEqual(loadPreferences(storage), DEFAULT_PREFERENCES);
-  const custom = { gain: 0, a4: 415.5, scopeMs: 88, patchView: 'custom', language: 'zh-CN' };
+  const custom = { gain: 0, a4: 415.5, scopeMs: 88, patchView: 'custom', language: 'zh-CN', envelopeHoldMs: 543 };
   savePreferences(storage, custom);
   assert.deepEqual(loadPreferences(storage), custom);
   assert.equal(restoreSession(storage).activeChip, 'YM2413');
-  savePreferences(storage, { ...custom, a4: -1, scopeMs: 1000, patchView: '?' });
+  savePreferences(storage, { ...custom, a4: -1, scopeMs: 1000, patchView: '?', envelopeHoldMs: 0 });
   assert.deepEqual(loadPreferences(storage), { ...DEFAULT_PREFERENCES, gain: 0, language: 'zh-CN' });
+  savePreferences(storage, { gain: 72, language: 'zh-CN' });
+  assert.deepEqual(loadPreferences(storage), { ...DEFAULT_PREFERENCES, gain: 72, language: 'zh-CN' });
 });
 
 test('alternate A4 tunes new notes and labels original VGM pitches without retuning the song', () => {
@@ -373,4 +376,23 @@ test('the preset tables used by the inspector match the bundled WASM', () => {
     const bytes = banks[chip].slice(instrument * 8, (instrument + 1) * 8);
     assert.deepEqual(render(chip, 0, bytes), rom);
   }
+});
+
+test('auto envelope length includes slow release and reaches key-off for short drums', () => {
+  const core = new Core(module);
+  const base = { id: 1, clock: DEFAULT_CLOCK, chip: 'YM2413', flags: 0, gateMs: 500 };
+  const patch = [...DEFAULT_PATCH];
+  patch[7] = 2;
+  const slow = previewEnvelope(core, {
+    ...base, ...noteRegisters(60, DEFAULT_CLOCK), sound: { kind: 'custom', patch },
+  });
+  assert.ok(slow.endMs > slow.gateMs + 850);
+  assert.equal(slow.car[slow.endMs], 127);
+  assert.equal(slow.limited, false);
+  const hat = previewEnvelope(core, {
+    ...base, fnum: 0x150, block: 2, sound: { kind: 'drum', channel: 7, mask: 1, slot: 0 },
+  });
+  assert.equal(hat.endMs, 500);
+  assert.ok(hat.mod.slice(0, 300).some(sample => sample < 127));
+  assert.ok(hat.mod.slice(300).every(sample => sample === 127));
 });

@@ -18,7 +18,7 @@ import {
 import { durationLabel, readVgm, type Song } from './vgm.ts';
 import { demoSong } from './demo.ts';
 import { drawEnvelope, drawScope } from './graphs.ts';
-import type { EnvelopeRequest, EnvelopeResult } from './envelope-worker.ts';
+import type { EnvelopeRequest, EnvelopeResult } from './envelope.ts';
 import {
   DEFAULT_PREFERENCES, loadPreferences, savePreferences, scopeSamples, type Preferences,
 } from './preferences.ts';
@@ -56,7 +56,8 @@ function initialSnapshot(session: SessionState): Snapshot {
   const scopeLength = scopeSamples(preferences.scopeMs);
   return {
     chip, clock, registers, revisions: new Uint32Array(64), drums: new Uint32Array(5),
-    envelopes: new Uint16Array(18).fill(127), scope: new Float32Array(VOICES * scopeLength * 2), scopeLength,
+    envelopes: new Uint16Array(18).fill(127),
+    scope: new Float32Array(VOICES * scopeLength * 2), scopeLength,
     scopeCursor: 0, scopeFrames: 0, scopeEpoch: 0, position: 0, transport: 'manual',
     drumLatches: registers[0x0e] & 31, settingsRevision: 0, session,
   };
@@ -181,7 +182,8 @@ const channelSelect = get('#channel-select');
 const drumButtons = all<HTMLButtonElement>('[data-drum]');
 const scopeTiles = all<HTMLButtonElement>('.scope-tile');
 const scopeCanvases = scopeTiles.map(tile => tile.querySelector('canvas')!);
-const rangeGate = get<HTMLSelectElement>('#envelope-gate');
+const envelopeGateInput = get<HTMLInputElement>('#envelope-gate');
+const envelopeAxisInput = get<HTMLInputElement>('#envelope-axis');
 const tabs = all<HTMLButtonElement>('[data-select-op]');
 const registerRows = all<HTMLElement>('.reg-row[data-register]').map(element => ({
   element, address: Number(element.dataset.register),
@@ -732,7 +734,11 @@ get('#registers').addEventListener('pointerout', event => linkBits(event.target,
 get('#registers').addEventListener('focusin', event => linkBits(event.target, true));
 get('#registers').addEventListener('focusout', event => linkBits(event.target, false));
 
-const canvasEnvelope = all<HTMLCanvasElement>('[data-adsr]');
+const envelopePlots = all<HTMLElement>('.operator').map(panel => ({
+  canvas: panel.querySelector<HTMLCanvasElement>('canvas[data-adsr]')!,
+  axisLabel: panel.querySelector<HTMLElement>('[data-envelope-axis]')!,
+}));
+const envelopeLimit = get('#envelope-limit');
 const envelopeWorker = new Worker(new URL('./envelope-worker.ts', import.meta.url), { type: 'module' });
 let envelopeReady = false;
 let envelopeTimer = 0;
@@ -742,6 +748,8 @@ let waitingEnvelope: EnvelopeRequest | undefined;
 let busyEnvelope = false;
 let envelopeResult: EnvelopeResult | undefined;
 let renderedEnvelopeId: number | undefined;
+let renderedEnvelopeAxis = 0;
+let envelopeAxisOverride: number | undefined;
 let song: Song | undefined;
 let demoLoaded = false;
 let songLoadError: (() => string) | undefined;
@@ -780,20 +788,61 @@ function runEnvelope() {
 function requestEnvelope() {
   const rom = displayedRom();
   const drum = rom ? drumForSelection() : undefined;
-  const sound: EnvelopeRequest['sound'] = drum ? { kind: 'drum', channel: drum.channel, mask: 1 << drum.bit } :
+  const sound: EnvelopeRequest['sound'] = drum ? { kind: 'drum', channel: drum.channel, mask: 1 << drum.bit, slot: drum.slot } :
     rom ? { kind: 'preset', instrument: rom } : { kind: 'custom', patch: Array.from(state.registers.slice(0, 8)) };
   const fnum = readFnum(state.registers, channel());
   const pitch = fnum || drum ? { fnum, block: readBlock(state.registers, channel()) }
     : noteRegisters(60, state.clock, preferences.a4);
-  const gateMs = Number(rangeGate.value);
+  const gateMs = preferences.envelopeHoldMs;
   const flags = state.registers[0x20 + channel()] & 32;
-  const key = JSON.stringify([state.chip, state.clock, flags, pitch.fnum, pitch.block, gateMs, sound]);
+  const key = JSON.stringify([selected, state.chip, state.clock, flags, pitch.fnum, pitch.block, gateMs, sound]);
   if (key === lastEnvelope) return;
   lastEnvelope = key;
+  envelopeAxisOverride = undefined;
   waitingEnvelope = { id: ++envelopeId, sound, clock: state.clock, chip: state.chip, ...pitch, flags, gateMs };
   runEnvelope();
 }
-bindSelect(rangeGate, requestEnvelope);
+
+function envelopeAxis() {
+  return envelopeAxisOverride ?? Math.max(preferences.envelopeHoldMs, envelopeResult?.endMs ?? 0);
+}
+
+function commitEnvelopeAxis() {
+  if (envelopeAxisInput.value === '' && !envelopeAxisInput.validity.badInput) {
+    envelopeAxisOverride = undefined;
+  } else if (!envelopeAxisInput.checkValidity() || !Number.isFinite(envelopeAxisInput.valueAsNumber)) {
+    envelopeAxisInput.value = String(envelopeAxis());
+    say(() => t('envelopeAxisRange', { min: envelopeAxisInput.min, max: envelopeAxisInput.max }));
+    return;
+  } else {
+    envelopeAxisOverride = envelopeAxisInput.valueAsNumber;
+  }
+  requestRender();
+}
+envelopeAxisInput.addEventListener('change', commitEnvelopeAxis);
+envelopeAxisInput.addEventListener('keydown', event => {
+  if (event.key !== 'Enter') return;
+  event.preventDefault();
+  commitEnvelopeAxis();
+  envelopeAxisInput.blur();
+});
+
+function renderEnvelope(force: boolean) {
+  const axis = envelopeAxis();
+  if (envelopeAxisInput !== document.activeElement && envelopeAxisInput.value !== String(axis)) {
+    envelopeAxisInput.value = String(axis);
+  }
+  if (force || renderedEnvelopeId !== envelopeResult?.id || renderedEnvelopeAxis !== axis) {
+    renderedEnvelopeId = envelopeResult?.id;
+    renderedEnvelopeAxis = axis;
+    envelopeLimit.hidden = !envelopeResult?.limited;
+    for (const { canvas, axisLabel } of envelopePlots) {
+      const op = Number(canvas.dataset.adsr);
+      axisLabel.textContent = axis + ' ms';
+      drawEnvelope(canvas, op === 0 ? envelopeResult?.mod : envelopeResult?.car, envelopeResult?.gateMs ?? 0, axis, op);
+    }
+  }
+}
 
 function renderGraphs(force = false) {
   for (const voice of activeVoices()) {
@@ -814,13 +863,7 @@ function renderGraphs(force = false) {
     const note = nearestNote(hz, preferences.a4);
     tag.textContent = voice >= 9 ? (gate ? 'ON' : '') : note !== null ? noteName(note) : '';
   }
-  if (force || renderedEnvelopeId !== envelopeResult?.id) {
-    renderedEnvelopeId = envelopeResult?.id;
-    canvasEnvelope.forEach(canvas => {
-      const op = Number(canvas.dataset.adsr);
-      drawEnvelope(canvas, op === 0 ? envelopeResult?.mod : envelopeResult?.car, envelopeResult?.gateMs ?? 0, op);
-    });
-  }
+  renderEnvelope(force);
   const states = ['egAttack', 'egDecay', 'egSustain', 'egRelease', 'egDamp', 'egIdle'] as const;
   const previewOnly = preferences.patchView === 'custom' && (drumForSelection() || selectedInstrument() !== 0);
   all<HTMLElement>('[data-eg]').forEach(element => {
@@ -953,7 +996,9 @@ function setScopeTimebase() {
   get('#scope-timebase').textContent = preferences.scopeMs + ' ms';
 }
 
-function bindNumericPreference(input: HTMLInputElement, key: 'a4' | 'scopeMs', errorKey: 'a4Range' | 'scopeRange') {
+function bindNumericPreference(
+  input: HTMLInputElement, key: 'a4' | 'scopeMs' | 'envelopeHoldMs', errorKey: 'a4Range' | 'scopeRange' | 'envelopeHoldRange',
+) {
   input.value = String(preferences[key]);
   const commit = () => {
     const value = input.valueAsNumber;
@@ -989,6 +1034,7 @@ function bindNumericPreference(input: HTMLInputElement, key: 'a4' | 'scopeMs', e
 }
 bindNumericPreference(get<HTMLInputElement>('#a4'), 'a4', 'a4Range');
 bindNumericPreference(get<HTMLInputElement>('#scope-window'), 'scopeMs', 'scopeRange');
+bindNumericPreference(envelopeGateInput, 'envelopeHoldMs', 'envelopeHoldRange');
 
 function applyLanguage() {
   localize(preferences.language);
@@ -1168,8 +1214,8 @@ function render(force = false) {
   renderPerformance(now);
   renderRegisters(now);
   renderPlayer();
-  renderGraphs(force);
   requestEnvelope();
+  renderGraphs(force);
 }
 window.addEventListener('resize', () => requestRender(true));
 setScopeTimebase();
