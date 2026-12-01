@@ -21,7 +21,6 @@ const CHIPS: Chip[] = ['YM2413', 'VRC7'];
 export function defaultRegisterState(chip: Chip): RegisterState {
   const registers = new Uint8Array(64);
   registers.set(DEFAULT_PATCH);
-  registers.fill(4, 0x30, chip === 'YM2413' ? 0x39 : 0x36);
   return { chip, clock: DEFAULT_CLOCK, registers, melodyRegisters: null };
 }
 

@@ -6,7 +6,7 @@ import { Engine, SCOPE_HISTORY, SCOPE_LENGTH } from '../src/engine.ts';
 import { Core } from '../src/wasm.ts';
 import { defaultRegisterState, exportRegisters, importRegisters, restoreSession, saveSession } from '../src/register-state.ts';
 import { alignScope, scopeReference, scopeSample } from '../src/scope-align.ts';
-import { DEFAULT_CLOCK, DRUMS, frequency, noteRegisters, readFnum, VOICES } from '../src/opll.ts';
+import { DEFAULT_CLOCK, DRUMS, KEY_NOTES, frequency, keyboardCode, noteRegisters, readFnum, VOICES } from '../src/opll.ts';
 import { parseVgm, readVgm } from '../src/vgm.ts';
 import { demoSong } from '../src/demo.ts';
 
@@ -107,17 +107,33 @@ test('mirrors write the canonical register and playback stop restores manual set
   assert.equal(engine.snapshot().transport, 'manual');
 });
 
-test('NTSC and PAL align manual writes at 735 and 882 frames', () => {
+test('manual register writes take effect before the next render', () => {
   const engine = create();
-  for (const [rate, frames, byte] of [[60, 735, 22], [50, 882, 88]]) {
-    engine.command({ kind: 'refresh', rate });
-    engine.command({ kind: 'align', align: true });
-    write(engine, 0x10, byte);
-    engine.render(new Float32Array(frames - 1));
-    assert.notEqual(engine.registers[0x10], byte);
-    engine.render(new Float32Array(1));
-    assert.equal(engine.registers[0x10], byte);
+  write(engine, 0x10, 88);
+  assert.equal(engine.registers[0x10], 88);
+});
+
+test('new chip banks and manually enabled rhythm start with zero volume attenuation', () => {
+  const engine = create();
+  for (const [chip, end] of [['YM2413', 0x39], ['VRC7', 0x36]]) {
+    engine.command({ kind: 'configure', chip });
+    assert.ok(engine.registers.slice(0x30, end).every(byte => (byte & 15) === 0));
   }
+  engine.command({ kind: 'configure', chip: 'YM2413' });
+  engine.command({ kind: 'mode', rhythm: true });
+  assert.deepEqual([...engine.registers.slice(0x36, 0x39)], [0, 0, 0]);
+  assert.equal(engine.registers[0x0e], 0x20);
+});
+
+test('Shift without a physical code maps to C5 and a labeled left Shift maps to F3', () => {
+  const forwarded = keyboardCode({ key: 'Shift', code: '', location: 0 });
+  const left = keyboardCode({ key: 'Shift', code: 'ShiftLeft', location: 1 });
+  assert.equal(KEY_NOTES[forwarded], 72);
+  assert.equal(KEY_NOTES[left], 53);
+  assert.equal(keyboardCode({ key: 'Shift', code: 'ShiftRight', location: 2 }), forwarded);
+  assert.equal(KEY_NOTES.KeyC, 59);
+  assert.equal(KEY_NOTES.KeyF, undefined);
+  assert.equal(DRUMS.find(drum => drum.code === 'BD').keyboard, 'Space');
 });
 
 test('VGZ parsing preserves mixed-chip waits, loop offsets and VRC7 header flags', async () => {
@@ -137,7 +153,6 @@ test('VGM applies writes on sample boundaries, pauses without advancing, and loo
   const engine = create();
   const song = parseVgm(fixture([0x61, 100, 0, 0x51, 0x10, 0xe9, 0x61, 100, 0, 0x66],
     { loop: 3 }).buffer);
-  engine.command({ kind: 'align', align: true });
   engine.command({ kind: 'song', song, loop: true });
   engine.render(new Float32Array(100));
   assert.equal(engine.registers[0x10], 0);
@@ -164,6 +179,7 @@ test('manual banks survive a reload with separate clocks, silent gates and a rhy
   engine.command({ kind: 'configure', chip: 'YM2413', clock: 4000000 });
   write(engine, 0x36, 0xee);
   engine.command({ kind: 'mode', rhythm: true });
+  write(engine, 0x36, 0x07);
   engine.command({ kind: 'drum-gate', voice: 9, value: true });
   press(engine, 'V', 60);
   const manual = engine.snapshot();
@@ -177,6 +193,7 @@ test('manual banks survive a reload with separate clocks, silent gates and a rhy
   const reopened = new Engine(new Core(module), restoreSession(browserStorage));
   assert.equal(reopened.clock, 4000000);
   assert.equal(reopened.registers[0x0e], 0x20);
+  assert.equal(reopened.registers[0x36], 0x07);
   assert.equal(gate(reopened, 0), false);
   assert.equal(readFnum(reopened.registers, 0), readFnum(manual.registers, 0));
   reopened.command({ kind: 'mode', rhythm: false });
@@ -192,10 +209,12 @@ test('bulk writes obey the active chip and preserve unrelated bits in rhythm mod
   const engine = create();
   const bulk = (field, source, chip = engine.chip) => engine.command({ kind: 'bulk', chip, field, source });
   write(engine, 0x30, 0x53);
+  write(engine, 0x38, 4);
   bulk('INST', 0);
   assert.equal(engine.registers[0x38], 0x54);
   engine.command({ kind: 'configure', chip: 'VRC7' });
   write(engine, 0x30, 0xc6);
+  write(engine, 0x35, 4);
   bulk('INST', 0, 'YM2413');
   assert.equal(engine.registers[0x35], 4);
   bulk('INST', 0);

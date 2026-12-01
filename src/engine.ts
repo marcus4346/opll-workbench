@@ -1,5 +1,5 @@
 import {
-  AUDIO_RATE, DEFAULT_CLOCK, DRUMS, VOICES, canonicalAddress,
+  DEFAULT_CLOCK, DRUMS, VOICES, canonicalAddress,
   noteRegisters, registerAllowed, type Chip,
 } from './opll.ts';
 import {
@@ -32,8 +32,6 @@ export type Command =
   | { kind: 'song-loop'; loop: boolean }
   | { kind: 'song-toggle' }
   | { kind: 'song-stop' }
-  | { kind: 'refresh'; rate: number }
-  | { kind: 'align'; align: boolean }
   | { kind: 'gain'; gain: number };
 
 export type Transport = 'manual' | 'playing' | 'paused' | 'ended';
@@ -80,12 +78,8 @@ export class Engine {
   private position = 0;
   private loop = false;
   private gain = 0.64;
-  private align = false;
-  private untilFrame = AUDIO_RATE / 60;
-  private pending: Command[] = [];
   chip: Chip = 'YM2413';
   clock = DEFAULT_CLOCK;
-  refresh = 60;
   transport: Transport = 'manual';
 
   constructor(core: Core, session = defaultSession()) {
@@ -241,7 +235,7 @@ export class Engine {
         this.owners[channel] = undefined;
       }
       this.write(0x0e, 0x20);
-      const defaults = [0x20, 0x50, 0xc0, 0x05, 0x05, 0x01, 0x04, 0x54, 0x45];
+      const defaults = [0x20, 0x50, 0xc0, 0x05, 0x05, 0x01, 0x00, 0x00, 0x00];
       RHYTHM_CHANNEL_REGISTERS.forEach((address, index) => this.write(address, defaults[index]));
     } else {
       this.write(0x0e, 0);
@@ -269,36 +263,6 @@ export class Engine {
   }
 
   command(command: Command) {
-    if (command.kind === 'refresh') {
-      this.refresh = command.rate;
-      this.untilFrame = AUDIO_RATE / this.refresh;
-      return;
-    }
-    if (command.kind === 'align') {
-      this.align = command.align;
-      this.untilFrame = AUDIO_RATE / this.refresh;
-      if (!this.align) this.flush();
-      return;
-    }
-    if (command.kind === 'release') {
-      this.pending = this.pending.filter(write => write.kind !== 'note' && write.kind !== 'drum');
-    }
-    if (command.kind === 'reset') this.pending.length = 0;
-    if (command.kind === 'song' || command.kind === 'configure' || command.kind === 'import') this.flush();
-    if (this.align && this.transport === 'manual' &&
-        ['field', 'delta', 'toggle', 'fnum', 'mode', 'note', 'drum', 'drum-gate', 'gate', 'bulk'].includes(command.kind)) {
-      this.pending.push(command);
-      return;
-    }
-    this.apply(command);
-  }
-
-  private flush() {
-    for (const command of this.pending) this.apply(command);
-    this.pending.length = 0;
-  }
-
-  private apply(command: Command) {
     switch (command.kind) {
       case 'gain': this.gain = command.gain; return;
       case 'song': {
@@ -403,8 +367,6 @@ export class Engine {
     let offset = 0;
     while (offset < output.length) {
       let count = Math.min(output.length - offset, 512);
-      const frameLocked = this.transport === 'manual' && this.align;
-      if (frameLocked) count = Math.min(count, this.untilFrame);
       if (this.transport === 'playing' && this.song) {
         const song = this.song;
         while (this.event < song.events.length && song.events[this.event] <= this.position) {
@@ -437,13 +399,6 @@ export class Engine {
       }
       this.scopeFrames = Math.min(SCOPE_HISTORY, this.scopeFrames + count);
       offset += count;
-      if (frameLocked) {
-        this.untilFrame -= count;
-        if (this.untilFrame === 0) {
-          this.flush();
-          this.untilFrame = AUDIO_RATE / this.refresh;
-        }
-      }
     }
   }
 

@@ -1,5 +1,6 @@
 export type Chip = 'YM2413' | 'VRC7';
 export const AUDIO_RATE = 44100;
+export const UI_REFRESH_LIMIT = 60;
 export const DEFAULT_CLOCK = 3579545;
 export const CLOCK_MIN = 100000;
 export const CLOCK_MAX = 10000000;
@@ -7,7 +8,7 @@ export const MELODY = 9;
 export const VOICES = 14;
 export const DEFAULT_PATCH = [0x21, 0x21, 0x1c, 0x07, 0xc2, 0x91, 0x25, 0x07];
 export const DRUMS = [
-  { name: '底鼓', code: 'BD', bit: 4, voice: 9, channel: 6, address: 0x36, shift: 0, keyboard: 'ControlRight', label: '右 Ctrl' },
+  { name: '底鼓', code: 'BD', bit: 4, voice: 9, channel: 6, address: 0x36, shift: 0, keyboard: 'Space', label: '空格' },
   { name: '踩镲', code: 'HH', bit: 0, voice: 10, channel: 7, address: 0x37, shift: 4, keyboard: 'ArrowRight', label: '→' },
   { name: '军鼓', code: 'SD', bit: 3, voice: 11, channel: 7, address: 0x37, shift: 0, keyboard: 'ArrowLeft', label: '←' },
   { name: '通鼓', code: 'TOM', bit: 2, voice: 12, channel: 8, address: 0x38, shift: 4, keyboard: 'ArrowDown', label: '↓' },
@@ -20,9 +21,18 @@ export const PALETTE = [
 export const KEY_NOTES: Record<string, number> = {
   ShiftLeft: 53, KeyZ: 55, KeyX: 57, KeyC: 59, KeyV: 60, KeyB: 62,
   KeyN: 64, KeyM: 65, Comma: 67, Period: 69, Slash: 71, ShiftRight: 72,
-  KeyA: 54, KeyS: 56, KeyD: 58, KeyF: 59, KeyG: 61, KeyH: 63,
+  KeyA: 54, KeyS: 56, KeyD: 58, KeyG: 61, KeyH: 63,
   KeyK: 66, KeyL: 68, Semicolon: 70,
 };
+
+export function keyboardCode({ key, code, location }: Pick<KeyboardEvent, 'key' | 'code' | 'location'>) {
+  if (key !== 'Shift' || code === 'ShiftLeft' || code === 'ShiftRight') return code;
+  if (location === 1) return 'ShiftLeft';
+  // The embedded browser can forward right Shift without a code or location.
+  if (location === 2 || !code || code === 'Unidentified') return 'ShiftRight';
+  return code;
+}
+
 const NOTE_NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
 
 export function frequency(fnum: number, block: number, clock: number) {

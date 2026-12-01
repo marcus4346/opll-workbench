@@ -1,4 +1,5 @@
 import { Engine, type Command } from './engine.ts';
+import { UI_REFRESH_LIMIT } from './opll.ts';
 import { Core } from './wasm.ts';
 import type { RegisterState, SessionState } from './register-state.ts';
 
@@ -38,7 +39,7 @@ class SynthesisProcessor extends AudioWorkletProcessor {
     if (!output) return true;
     this.engine.render(output);
     this.elapsed += output.length;
-    const interval = sampleRate / this.engine.refresh;
+    const interval = sampleRate / UI_REFRESH_LIMIT;
     if (this.elapsed >= interval) {
       this.elapsed %= interval;
       this.sendSnapshot();

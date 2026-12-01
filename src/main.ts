@@ -2,8 +2,9 @@ import './style.css';
 import workletUrl from './worklet.ts?worker&url';
 import { layout } from './layout.ts';
 import {
-  AUDIO_RATE, CLOCK_MAX, CLOCK_MIN, DRUMS, KEY_NOTES, PALETTE, VOICES,
-  canonicalAddress, frequency, hex, nearestNote, noteFrequency, noteName, readBlock, readFnum, registerAllowed, type Chip,
+  AUDIO_RATE, CLOCK_MAX, CLOCK_MIN, DRUMS, KEY_NOTES, PALETTE, UI_REFRESH_LIMIT, VOICES,
+  canonicalAddress, frequency, hex, keyboardCode, nearestNote, noteFrequency, noteName,
+  readBlock, readFnum, registerAllowed, type Chip,
 } from './opll.ts';
 import {
   CHANNEL_SHORTCUTS, FIELDS, OP_FIELDS, OP_SHORTCUTS, OP_SWITCHES, OP_SWITCH_LABELS,
@@ -166,7 +167,7 @@ const rowGlow = new Float64Array(64);
 const keyboard = get('#keyboard');
 const piano = new Map<number, HTMLButtonElement>();
 const keyboardNames: Record<string, string> = {
-  ShiftLeft: 'L⇧', ShiftRight: 'R⇧', KeyC: 'C/F', Comma: ',', Period: '.', Slash: '/', Semicolon: ';',
+  ShiftLeft: 'L⇧', ShiftRight: 'R⇧', Comma: ',', Period: '.', Slash: '/', Semicolon: ';',
 };
 
 function isRhythm() { return state.chip === 'YM2413' && Boolean(state.registers[0x0e] & 32); }
@@ -358,12 +359,12 @@ function refreshControls() {
 function selectVoice(voice: number) {
   if (!activeVoices().includes(voice)) return;
   selected = voice;
-  render();
+  requestRender();
 }
 
 function selectOperator(value: number) {
   operator = value;
-  render();
+  requestRender();
 }
 
 channelSelect.addEventListener('click', event => {
@@ -436,7 +437,7 @@ function buildKeyboard() {
     key.dataset.note = String(note);
     key.style.setProperty('--slot', String(white));
     key.setAttribute('aria-label', pitch);
-    const mapping = Object.entries(KEY_NOTES).find(([key, mapped]) => mapped === note && key !== 'KeyF');
+    const mapping = Object.entries(KEY_NOTES).find(([, mapped]) => mapped === note);
     if (mapping) {
       const label = document.createElement('kbd');
       label.textContent = keyboardNames[mapping[0]] ?? mapping[0].replace('Key', '');
@@ -595,7 +596,7 @@ get('#registers').addEventListener('click', event => {
   if (!button) return;
   if (button.dataset.selectRegister !== undefined) {
     selectedRegister = Number(button.dataset.selectRegister);
-    render();
+    requestRender();
   }
   if (button.dataset.bit !== undefined) {
     const address = Number(button.closest<HTMLElement>('[data-register]')?.dataset.register);
@@ -631,7 +632,7 @@ registerImport.addEventListener('change', async () => {
       stagedImport = imported;
       state = initialSnapshot(session);
       persist();
-      render();
+      requestRender();
     } else {
       send({ kind: 'import', state: imported });
     }
@@ -814,14 +815,6 @@ get<HTMLInputElement>('#clock').addEventListener('change', event => {
   }
   if (input.valueAsNumber !== state.clock) send({ kind: 'configure', chip: state.chip, clock: input.valueAsNumber });
 });
-all<HTMLButtonElement>('[data-refresh]').forEach(button => button.addEventListener('click', () => {
-  const rate = Number(button.dataset.refresh);
-  send({ kind: 'refresh', rate });
-  all<HTMLButtonElement>('[data-refresh]').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
-}));
-get<HTMLInputElement>('#align').addEventListener('change', event => {
-  send({ kind: 'align', align: (event.currentTarget as HTMLInputElement).checked });
-});
 get<HTMLInputElement>('#gain').addEventListener('input', event => {
   const input = event.currentTarget as HTMLInputElement;
   get('#gain-val').textContent = input.value + '%';
@@ -884,21 +877,36 @@ function bindPointer(container: HTMLElement, selector: string, start: (id: strin
 bindPointer(keyboard, '[data-note]', (id, target) => pressNote(id, Number(target.dataset.note)));
 bindPointer(get('#drums'), '[data-drum]', (id, target) => pressDrum(id, Number(target.dataset.drum)));
 
+let clickedPanel: Element | null = null;
+window.addEventListener('pointerdown', event => {
+  clickedPanel = event.target instanceof Element ? event.target.closest('.panel[tabindex]') : null;
+});
+window.addEventListener('focusout', event => {
+  if (event.target instanceof Element) event.target.classList.remove('hide-focus-ring');
+  if (event.target === clickedPanel) clickedPanel = null;
+});
+
 window.addEventListener('keydown', event => {
-  if (event.defaultPrevented || state.transport !== 'manual' || event.isComposing || event.metaKey || event.altKey) return;
+  if (event.defaultPrevented || state.transport !== 'manual' || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
   const target = event.target;
   if (target instanceof HTMLSelectElement ||
       (target instanceof HTMLElement && target.isContentEditable) ||
       (target instanceof HTMLInputElement && ['text', 'number', 'file', 'search'].includes(target.type))) return;
-  const code = event.code;
-  if (event.ctrlKey && code !== 'ControlRight' && !drumKeys.has(code) && !held.has('ControlRight')) return;
-  if (Object.hasOwn(KEY_NOTES, code)) {
+  const code = keyboardCode(event);
+  const note = KEY_NOTES[code];
+  const drum = isRhythm() ? drumKeys.get(code) : undefined;
+  if (typeof note === 'number' || drum !== undefined) {
+    if (drum !== undefined && target instanceof HTMLElement) {
+      if (target instanceof HTMLInputElement && target.type === 'range' && code.startsWith('Arrow')) return;
+      if (code === 'Space' && target.closest('summary, input[type="checkbox"]')) return;
+    }
+    // Preserve the outline for panels reached through keyboard navigation.
+    if (clickedPanel && target === clickedPanel) clickedPanel.classList.add('hide-focus-ring');
     event.preventDefault();
-    if (!event.repeat) pressNote(code, KEY_NOTES[code]);
-  } else if (isRhythm() && drumKeys.has(code)) {
-    if (target instanceof HTMLInputElement && target.type === 'range' && code.startsWith('Arrow')) return;
-    event.preventDefault();
-    if (!event.repeat) pressDrum(code, drumKeys.get(code)!);
+    if (!event.repeat) {
+      if (typeof note === 'number') pressNote(code, note);
+      else if (drum !== undefined) pressDrum(code, drum);
+    }
   } else if (shortcuts.has(code)) {
     event.preventDefault();
     if (event.repeat || timers.has(code)) return;
@@ -924,8 +932,9 @@ window.addEventListener('keydown', event => {
   }
 });
 window.addEventListener('keyup', event => {
-  release(event.code);
-  stopRepeat(event.code);
+  const code = keyboardCode(event);
+  release(code);
+  stopRepeat(code);
 });
 window.addEventListener('blur', () => {
   if (held.size) send({ kind: 'release' });
@@ -933,9 +942,25 @@ window.addEventListener('blur', () => {
   for (const code of timers.keys()) stopRepeat(code);
 });
 
+const frameInterval = 1000 / UI_REFRESH_LIMIT;
 let frame = 0;
-function requestRender() {
-  if (!frame) frame = requestAnimationFrame(() => { frame = 0; render(); });
+let nextFrameAt = 0;
+let forceRender = false;
+function requestRender(force = false) {
+  forceRender ||= force;
+  if (!frame) frame = requestAnimationFrame(drawFrame);
+}
+function drawFrame(timestamp: number) {
+  // Allow for timestamp rounding on displays with a nominal 60 Hz refresh.
+  if (timestamp + 0.5 < nextFrameAt) {
+    frame = requestAnimationFrame(drawFrame);
+    return;
+  }
+  frame = 0;
+  nextFrameAt = (timestamp - nextFrameAt >= frameInterval ? timestamp : nextFrameAt) + frameInterval;
+  const force = forceRender;
+  forceRender = false;
+  render(force);
 }
 function receive(snapshot: Snapshot) {
   const now = performance.now();
@@ -959,5 +984,5 @@ function render(force = false) {
   renderGraphs(force);
   requestEnvelope();
 }
-window.addEventListener('resize', () => render(true));
-render(true);
+window.addEventListener('resize', () => requestRender(true));
+requestRender(true);

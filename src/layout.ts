@@ -99,10 +99,6 @@ export const layout = `
         <input id="clock" class="number clock-input" type="number" min="100000" max="10000000" step="1" value="3579545">
         <div class="clock-readout"><span id="native-rate">49.716 kHz</span> 芯片更新率</div>
         <div class="clock-readout">44.1 kHz 音频输出</div>
-        <div class="setting"><span class="setting-label">界面刷新</span><div class="segments" aria-label="界面刷新">
-          <button type="button" data-refresh="60" aria-pressed="true">NTSC · 60</button><button type="button" data-refresh="50" aria-pressed="false">PAL · 50</button>
-        </div></div>
-        <label class="check-control"><input id="align" type="checkbox">手动写入对齐 VBlank</label>
       </div>
     </details>
   </section>
