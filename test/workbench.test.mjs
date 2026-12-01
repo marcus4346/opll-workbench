@@ -2,8 +2,10 @@ import { readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Engine, SCOPE_LENGTH } from '../src/engine.ts';
+import { Engine, SCOPE_HISTORY, SCOPE_LENGTH } from '../src/engine.ts';
 import { Core } from '../src/wasm.ts';
+import { defaultRegisterState, exportRegisters, importRegisters, restoreSession, saveSession } from '../src/register-state.ts';
+import { alignScope, scopeReference, scopeSample } from '../src/scope-align.ts';
 import { DEFAULT_CLOCK, DRUMS, frequency, noteRegisters, readFnum, VOICES } from '../src/opll.ts';
 import { parseVgm, readVgm } from '../src/vgm.ts';
 import { demoSong } from '../src/demo.ts';
@@ -37,8 +39,8 @@ test('WASM renders melody audio, a per-voice trace and distinct operator envelop
   engine.render(buffer);
   const snapshot = engine.snapshot();
   assert.ok(max(buffer) > 0.003);
-  assert.ok(max(snapshot.scope.slice(0, SCOPE_LENGTH)) > 0.03);
-  assert.equal(max(snapshot.scope.slice(SCOPE_LENGTH)), 0);
+  assert.ok(max(snapshot.scope.slice(0, SCOPE_HISTORY)) > 0.03);
+  assert.equal(max(snapshot.scope.slice(SCOPE_HISTORY)), 0);
   assert.notEqual(snapshot.envelopes[0], snapshot.envelopes[1]);
 });
 
@@ -78,7 +80,7 @@ test('all five drums produce individual traces and VRC7 limits voices to six', (
   engine.render(buffer);
   const snapshot = engine.snapshot();
   for (const drum of DRUMS) {
-    assert.ok(max(snapshot.scope.slice(drum.voice * SCOPE_LENGTH, (drum.voice + 1) * SCOPE_LENGTH)) > 0, drum.code);
+    assert.ok(max(snapshot.scope.slice(drum.voice * SCOPE_HISTORY, (drum.voice + 1) * SCOPE_HISTORY)) > 0, drum.code);
   }
   assert.deepEqual(Array.from(snapshot.drums), [1, 1, 1, 1, 1]);
   engine.command({ kind: 'configure', chip: 'VRC7', clock: DEFAULT_CLOCK });
@@ -148,5 +150,135 @@ test('VGM applies writes on sample boundaries, pauses without advancing, and loo
   engine.render(new Float32Array(100));
   assert.equal(engine.snapshot().position, 101);
   assert.equal(engine.snapshot().transport, 'playing');
-  assert.equal(engine.snapshot().scope.length, SCOPE_LENGTH * VOICES);
+  assert.equal(engine.snapshot().scope.length, SCOPE_HISTORY * VOICES);
+});
+
+test('manual banks survive a reload with separate clocks, silent gates and a rhythm backup', () => {
+  const engine = create();
+  const storage = new Map();
+  const browserStorage = { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) };
+  engine.command({ kind: 'configure', chip: 'VRC7', clock: 3500000 });
+  write(engine, 0x30, 0x97);
+  press(engine, 'V', 60);
+  const vrc7Pitch = readFnum(engine.registers, 0);
+  engine.command({ kind: 'configure', chip: 'YM2413', clock: 4000000 });
+  write(engine, 0x36, 0xee);
+  engine.command({ kind: 'mode', rhythm: true });
+  engine.command({ kind: 'drum-gate', voice: 9, value: true });
+  press(engine, 'V', 60);
+  const manual = engine.snapshot();
+  assert.ok(manual.registers[0x0e] & 0x10);
+  assert.ok(gate(engine, 0));
+  engine.command({ kind: 'song', song: demoSong(), loop: true });
+  engine.render(new Float32Array(4096));
+  const playing = engine.snapshot();
+  assert.deepEqual(playing.session, manual.session);
+  saveSession(browserStorage, playing.session);
+  const reopened = new Engine(new Core(module), restoreSession(browserStorage));
+  assert.equal(reopened.clock, 4000000);
+  assert.equal(reopened.registers[0x0e], 0x20);
+  assert.equal(gate(reopened, 0), false);
+  assert.equal(readFnum(reopened.registers, 0), readFnum(manual.registers, 0));
+  reopened.command({ kind: 'mode', rhythm: false });
+  assert.equal(reopened.registers[0x36], 0xee);
+  reopened.command({ kind: 'configure', chip: 'VRC7' });
+  assert.equal(reopened.clock, 3500000);
+  assert.equal(reopened.registers[0x30], 0x97);
+  assert.equal(readFnum(reopened.registers, 0), vrc7Pitch);
+  assert.equal(gate(reopened, 0), false);
+});
+
+test('bulk writes obey the active chip and preserve unrelated bits in rhythm mode', () => {
+  const engine = create();
+  const bulk = (field, source, chip = engine.chip) => engine.command({ kind: 'bulk', chip, field, source });
+  write(engine, 0x30, 0x53);
+  bulk('INST', 0);
+  assert.equal(engine.registers[0x38], 0x54);
+  engine.command({ kind: 'configure', chip: 'VRC7' });
+  write(engine, 0x30, 0xc6);
+  bulk('INST', 0, 'YM2413');
+  assert.equal(engine.registers[0x35], 4);
+  bulk('INST', 0);
+  assert.equal(engine.registers[0x35], 0xc4);
+  engine.command({ kind: 'configure', chip: 'YM2413' });
+  assert.equal(engine.registers[0x30], 0x53);
+  engine.command({ kind: 'mode', rhythm: true });
+  write(engine, 0x36, 0xf0);
+  write(engine, 0x37, 0xb2);
+  const hh = DRUMS.find(drum => drum.code === 'HH');
+  bulk('VOL', hh.voice);
+  for (let channel = 0; channel < 6; channel++) assert.equal(engine.registers[0x30 + channel], 0x5b);
+  assert.deepEqual([...engine.registers.slice(0x36, 0x39)], [0xfb, 0xbb, 0xbb]);
+  const rhythmRegisters = engine.registers.slice();
+  write(engine, 0x30, 0x8b);
+  write(engine, 0x20, 0x23);
+  bulk('INST', 0);
+  bulk('SUS', 0);
+  assert.equal(engine.registers[0x35], 0x8b);
+  assert.equal(engine.registers[0x25], 0x20);
+  assert.deepEqual(engine.registers.slice(0x26, 0x29), rhythmRegisters.slice(0x26, 0x29));
+  assert.deepEqual(engine.registers.slice(0x36, 0x39), rhythmRegisters.slice(0x36, 0x39));
+});
+
+test('drum latch survives momentary release and raw edits update the latch', () => {
+  const engine = create();
+  const hh = DRUMS.find(drum => drum.code === 'HH');
+  const bd = DRUMS.find(drum => drum.code === 'BD');
+  const mask = 1 << hh.bit;
+  const hit = (id, down) => engine.command({ kind: 'drum', voice: hh.voice, id, down });
+  engine.command({ kind: 'mode', rhythm: true });
+  engine.command({ kind: 'drum-gate', voice: hh.voice, value: true });
+  hit('keyboard', true);
+  hit('pointer', true);
+  hit('keyboard', false);
+  engine.command({ kind: 'drum-gate', voice: hh.voice, value: false });
+  assert.equal(engine.registers[0x0e], 0x20 | mask);
+  hit('pointer', false);
+  assert.equal(engine.registers[0x0e], 0x20);
+  write(engine, 0x0e, 0x20 | mask);
+  hit('keyboard', true);
+  engine.command({ kind: 'drum', voice: bd.voice, id: 'bd', down: true });
+  engine.command({ kind: 'release' });
+  assert.equal(engine.registers[0x0e], 0x20 | mask);
+  assert.equal(engine.snapshot().drumLatches, mask);
+});
+
+test('register JSON preserves captured bytes and imports into the matching bank', () => {
+  const engine = create();
+  write(engine, 0x30, 0x6b);
+  const capture = defaultRegisterState('VRC7');
+  capture.registers[0x10] = 0xaa;
+  capture.registers[0x20] = 0x15;
+  const file = exportRegisters(capture);
+  assert.deepEqual(importRegisters(file), capture);
+  assert.throws(() => importRegisters(file.replace('"VRC7"', '"YM2413"')), /地址数量/);
+  assert.throws(() => importRegisters(file.replace('"AA"', '"ZZ"')), /十六进制/);
+  assert.throws(() => importRegisters('{}'), /寄存器 JSON/);
+  engine.command({ kind: 'song', song: demoSong(), loop: true });
+  engine.command({ kind: 'import', state: importRegisters(file) });
+  assert.equal(engine.snapshot().transport, 'manual');
+  assert.equal(engine.chip, 'VRC7');
+  assert.deepEqual(engine.registers, capture.registers);
+  assert.equal(engine.snapshot().session.banks.YM2413.registers[0x30], 0x6b);
+});
+
+test('scope windows align successive phases at the center and fall back for silence', () => {
+  const samples = offset => Float32Array.from({ length: SCOPE_HISTORY }, (_, index) => {
+    const phase = (index + offset) * (2 * Math.PI / 128);
+    return 0.2 + Math.sin(phase) + 0.7 * Math.sin(3 * phase + 0.6);
+  });
+  const first = samples(7);
+  const initial = alignScope(first);
+  const reference = scopeReference(first, initial);
+  assert.ok(initial.triggered);
+  for (const offset of [9, 47, 120, 209]) {
+    const next = samples(offset);
+    const align = alignScope(next, reference);
+    assert.ok(align.triggered);
+    assert.ok(Math.abs(scopeSample(next, align.start + (SCOPE_LENGTH - 1) / 2) - align.level) < 1e-6);
+    assert.ok(max(scopeReference(next, align).map((sample, index) => sample - reference[index])) < 1e-4);
+  }
+  assert.deepEqual(alignScope(new Float32Array(SCOPE_HISTORY), reference), {
+    start: SCOPE_HISTORY - SCOPE_LENGTH, level: 0, triggered: false,
+  });
 });

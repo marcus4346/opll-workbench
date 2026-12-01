@@ -1,5 +1,5 @@
 import { DRUMS, hex, PALETTE, VOICES } from './opll.ts';
-import { FIELDS, OP_FIELDS, type Field } from './fields.ts';
+import { BULK_LABELS, FIELDS, OP_FIELDS, isBulkField, type Field } from './fields.ts';
 
 export const fieldMarkup = (field: Field, operator?: number) => {
   const id = 'field-' + field.key + (operator === undefined ? '' : '-' + operator);
@@ -24,8 +24,11 @@ export const fieldMarkup = (field: Field, operator?: number) => {
     widget = '<button type="button" id="' + id + '" class="switch" role="switch" aria-checked="false" aria-label="' +
       field.label + '"><span></span></button>';
   }
+  const bulk = isBulkField(key) ? '<button type="button" class="apply-all" data-apply-all="' + key +
+    '" aria-label="将' + BULK_LABELS[key] + '应用到全部" title="将' + BULK_LABELS[key] + '应用到全部">全部</button>' : '';
   return '<div class="field field-' + key.toLowerCase() + '" data-field="' + key +
-    (operator === undefined ? '' : '" data-operator="' + operator) + '">' + label + badge + '<div class="widget">' + widget + '</div></div>';
+    (operator === undefined ? '' : '" data-operator="' + operator) + '">' + label + badge +
+    '<div class="widget">' + widget + '</div>' + bulk + '</div>';
 };
 
 const topFields = FIELDS.slice(0, 6).map(field => fieldMarkup(field)).join('');
@@ -43,7 +46,7 @@ const operator = (index: number, title: string, name: string) =>
 const scopeMarkup = Array.from({ length: VOICES }, (_, voice) =>
   '<button type="button" class="scope-tile" aria-pressed="false" data-voice="' + voice + '" style="--voice:' + PALETTE[voice] + '">' +
   '<span class="scope-label"><span>' + (voice < 9 ? 'CH ' + String(voice + 1).padStart(2, '0') : DRUMS[voice - 9].name) +
-  '</span><span class="scope-value"></span></span><canvas aria-hidden="true"></canvas></button>').join('');
+  '</span><span class="scope-instrument"></span><span class="scope-value"></span></span><canvas aria-hidden="true"></canvas></button>').join('');
 
 const registerMarkup = [
   ['音色与模式', 0x00], ['F-Number 低位', 0x10], ['音高与按键', 0x20], ['乐器与衰减', 0x30],
@@ -60,10 +63,8 @@ const registerMarkup = [
 
 const performanceMarkup = `
 <section class="panel performance" tabindex="0" aria-label="演奏区" id="performance">
-  <div class="panel-heading"><div><h2>演奏区</h2><p>左 Shift · F3 &nbsp; V · C4 &nbsp; 右 Shift · C5</p></div>
-    <div class="segments keyboard-range" aria-label="琴键视图"><button type="button" data-scroll="low">低音</button>
-      <button type="button" data-scroll="middle">演奏音区</button><button type="button" data-scroll="high">高音</button></div></div>
-  <div class="keyboard-scroll" id="keyboard-scroll"><div class="keyboard" id="keyboard"></div></div>
+  <div class="panel-heading"><div><h2>演奏区</h2><p>左 Shift · F3 &nbsp; V · C4 &nbsp; 右 Shift · C5</p></div></div>
+  <div class="keyboard-frame"><div class="keyboard" id="keyboard"></div></div>
   <div class="drum-row" id="drums">${DRUMS.map(drum => '<button type="button" class="drum" data-drum="' + drum.voice +
     '" style="--voice:' + PALETTE[drum.voice] + '"><span class="drum-light"></span><span>' + drum.name +
     '</span><kbd>' + drum.label + '</kbd></button>').join('')}</div>
@@ -114,14 +115,13 @@ export const layout = `
         <option value="160">160 ms</option><option value="350" selected>350 ms</option><option value="700">700 ms</option>
       </select></label></div>
       <div class="shared-fields">${sharedFields}</div>
-      <div class="operators">${operator(0, '调制器', 'MODULATOR')}${operator(1, '载波', 'CARRIER')}</div>
+      <div class="operators">${operator(1, '载波', 'CARRIER')}${operator(0, '调制器', 'MODULATOR')}</div>
     </section>
     <div class="monitor-stack">
       <section class="panel monitors" tabindex="0" aria-label="实时示波器" id="monitors">
-        <div class="panel-heading"><div><h2>实时示波器</h2><p id="scope-summary">9 路旋律</p></div><span class="timebase">约 12 ms</span></div>
+        <div class="panel-heading"><div><h2>实时示波器</h2><p id="scope-summary">9 路旋律</p></div><span class="timebase">11.6 ms</span></div>
         <div class="scope-grid" id="scopes">${scopeMarkup}</div>
       </section>
-      ${performanceMarkup}
       <section class="panel player" aria-label="VGM 播放">
         <div class="panel-heading"><div><h2>VGM 播放</h2><p id="song-name">导入 .vgm 或 .vgz</p></div><label for="file" class="quiet file-label">打开文件</label>
           <input type="file" class="visually-hidden" id="file" accept=".vgm,.vgz,application/gzip"></div>
@@ -133,11 +133,19 @@ export const layout = `
       </section>
     </div>
   </div>
+  ${performanceMarkup}
   <section class="panel registers" id="registers" aria-label="寄存器位图">
     <div class="panel-heading"><div><h2>寄存器位图</h2><p>64 个地址 · 二进制 · 最后写入值</p></div>
-      <form class="raw-editor" id="raw-editor"><label for="raw-value" id="raw-address">0x00</label>
-        <input id="raw-value" class="number hex-input" maxlength="2" value="21" aria-label="十六进制寄存器数据" pattern="[0-9a-fA-F]{1,2}" required>
-        <button type="submit" class="quiet">写入</button></form></div>
+      <div class="register-actions">
+        <form class="raw-editor" id="raw-editor"><label for="raw-value" id="raw-address">0x00</label>
+          <input id="raw-value" class="number hex-input" maxlength="2" value="21" aria-label="十六进制寄存器数据" pattern="[0-9a-fA-F]{1,2}" required>
+          <button type="submit" class="quiet">写入</button></form>
+        <label for="register-import" class="quiet file-label">导入寄存器</label>
+        <input type="file" class="visually-hidden" id="register-import" accept=".json,application/json">
+        <button type="button" class="quiet" id="register-export">导出寄存器</button>
+      </div>
+    </div>
+    <p id="register-file-status" role="status" hidden></p>
     <div class="register-grid">${registerMarkup}</div>
   </section>
   <p class="notification" id="notice" role="status" hidden></p>

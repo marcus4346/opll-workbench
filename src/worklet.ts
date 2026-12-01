@@ -1,5 +1,6 @@
 import { Engine, type Command } from './engine.ts';
 import { Core } from './wasm.ts';
+import type { RegisterState, SessionState } from './register-state.ts';
 
 declare const sampleRate: number;
 declare class AudioWorkletProcessor {
@@ -7,7 +8,9 @@ declare class AudioWorkletProcessor {
   constructor(options?: AudioWorkletNodeOptions);
 }
 declare function registerProcessor(name: string, processor: typeof AudioWorkletProcessor): void;
-type WorkletOptions = { processorOptions: { module: WebAssembly.Module } };
+type WorkletOptions = {
+  processorOptions: { module: WebAssembly.Module; session: SessionState; imported: RegisterState | null };
+};
 
 class SynthesisProcessor extends AudioWorkletProcessor {
   private readonly engine: Engine;
@@ -15,7 +18,9 @@ class SynthesisProcessor extends AudioWorkletProcessor {
 
   constructor(options: WorkletOptions) {
     super();
-    this.engine = new Engine(new Core(options.processorOptions.module));
+    const { module, session, imported } = options.processorOptions;
+    this.engine = new Engine(new Core(module), session);
+    if (imported) this.engine.command({ kind: 'import', state: imported });
     this.port.onmessage = ({ data }: MessageEvent<Command>) => this.engine.command(data);
     this.sendSnapshot();
   }

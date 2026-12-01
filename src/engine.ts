@@ -1,22 +1,31 @@
 import {
-  AUDIO_RATE, DEFAULT_CLOCK, DEFAULT_PATCH, DRUMS, VOICES, canonicalAddress,
+  AUDIO_RATE, DEFAULT_CLOCK, DRUMS, VOICES, canonicalAddress,
   noteRegisters, registerAllowed, type Chip,
 } from './opll.ts';
+import {
+  defaultRegisterState, defaultSession, RHYTHM_CHANNEL_REGISTERS, silence,
+  type RegisterState, type SessionState,
+} from './register-state.ts';
 import { Core } from './wasm.ts';
 import type { Song } from './vgm.ts';
 
 export const SCOPE_LENGTH = 512;
+export const SCOPE_HISTORY = SCOPE_LENGTH * 2;
+export type BulkField = 'INST' | 'VOL' | 'SUS';
 
 export type Command =
-  | { kind: 'configure'; chip: Chip; clock: number }
+  | { kind: 'configure'; chip: Chip; clock?: number }
+  | { kind: 'import'; state: RegisterState }
   | { kind: 'reset' }
+  | { kind: 'bulk'; chip: Chip; field: BulkField; source: number }
   | { kind: 'field'; address: number; mask: number; shift: number; value: number }
   | { kind: 'delta'; address: number; mask: number; shift: number; amount: number }
   | { kind: 'toggle'; address: number; mask: number }
   | { kind: 'fnum'; channel: number; value?: number; amount?: number }
   | { kind: 'mode'; rhythm: boolean }
   | { kind: 'note'; id: string; note: number; down: boolean; preferred: number }
-  | { kind: 'drum'; voice: number; down: boolean }
+  | { kind: 'drum'; voice: number; down: boolean; id?: string }
+  | { kind: 'drum-gate'; voice: number; value: boolean }
   | { kind: 'release' }
   | { kind: 'gate'; channel: number; value: boolean }
   | { kind: 'song'; song: Song; loop: boolean }
@@ -38,26 +47,35 @@ export interface Snapshot {
   envelopes: Uint16Array;
   scope: Float32Array;
   scopeCursor: number;
+  scopeFrames: number;
+  scopeEpoch: number;
   position: number;
   transport: Transport;
+  drumLatches: number;
+  settingsRevision: number;
+  session: SessionState;
 }
 
 type VoiceOwner = { id: string; stamp: number };
-type ManualState = { chip: Chip; clock: number; registers: Uint8Array };
 
 export class Engine {
   private readonly core: Core;
   readonly registers = new Uint8Array(64);
   private readonly revisions = new Uint32Array(64);
   private readonly drums = new Uint32Array(5);
-  private readonly scope = new Float32Array(VOICES * SCOPE_LENGTH);
+  private readonly scope = new Float32Array(VOICES * SCOPE_HISTORY);
+  private readonly drumHolds = new Map<string, number>();
   private readonly owners: (VoiceOwner | undefined)[] = Array(9).fill(undefined);
   private readonly envelopes = new Uint16Array(18);
+  private readonly session: SessionState;
   private scopeCursor = 0;
+  private scopeFrames = 0;
+  private scopeEpoch = 0;
+  private drumLatches = 0;
+  private settingsRevision = 0;
   private stamp = 0;
   private song: Song | null = null;
-  private manualState: ManualState | null = null;
-  private melodyRegisters: number[] | null = null;
+  private melodyRegisters: Uint8Array | null = null;
   private event = 0;
   private position = 0;
   private loop = false;
@@ -70,10 +88,10 @@ export class Engine {
   refresh = 60;
   transport: Transport = 'manual';
 
-  constructor(core: Core) {
+  constructor(core: Core, session = defaultSession()) {
     this.core = core;
-    this.powerOn(this.chip, this.clock);
-    this.initializePatch();
+    this.session = { activeChip: session.activeChip, banks: { ...session.banks } };
+    this.restore(silence(session.banks[session.activeChip]));
   }
 
   private powerOn(chip: Chip, clock: number) {
@@ -82,13 +100,13 @@ export class Engine {
     this.core.reset(clock, chip);
     this.registers.fill(0);
     this.owners.fill(undefined);
+    this.drumHolds.clear();
+    this.drumLatches = 0;
+    this.melodyRegisters = null;
     this.scope.fill(0);
     this.scopeCursor = 0;
-  }
-
-  private initializePatch() {
-    DEFAULT_PATCH.forEach((byte, address) => this.write(address, byte));
-    for (let ch = 0; ch < this.channelCount(); ch++) this.write(0x30 + ch, 4);
+    this.scopeFrames = 0;
+    this.scopeEpoch++;
   }
 
   private write(address: number, data: number) {
@@ -107,7 +125,11 @@ export class Engine {
   }
 
   private channelCount() {
-    return this.chip === 'VRC7' || this.registers[0x0e] & 32 ? 6 : 9;
+    return this.chip === 'VRC7' || this.rhythmMode() ? 6 : 9;
+  }
+
+  private rhythmMode() {
+    return this.chip === 'YM2413' && Boolean(this.registers[0x0e] & 32);
   }
 
   private setFnum(channel: number, value: number) {
@@ -147,41 +169,103 @@ export class Engine {
     this.owners[channel] = { id, stamp: ++this.stamp };
   }
 
-  private drum(voice: number, down: boolean) {
+  private drum(voice: number, down: boolean, id: string) {
     const drum = DRUMS.find(item => item.voice === voice);
-    if (!drum || !(this.registers[0x0e] & 32)) return;
+    if (!drum || !this.rhythmMode()) return;
     const mask = 1 << drum.bit;
-    if (down && this.registers[0x0e] & mask) this.write(0x0e, this.registers[0x0e] & ~mask);
-    this.write(0x0e, (this.registers[0x0e] & ~mask) | (down ? mask : 0));
+    if (down) {
+      if (this.drumHolds.has(id)) return;
+      this.drumHolds.set(id, mask);
+      if (this.registers[0x0e] & mask) this.write(0x0e, this.registers[0x0e] & ~mask);
+    } else {
+      if (this.drumHolds.get(id) !== mask) return;
+      this.drumHolds.delete(id);
+    }
+    this.refreshDrumGates();
+  }
+
+  private refreshDrumGates() {
+    if (!this.rhythmMode()) return;
+    let gates = this.drumLatches;
+    for (const mask of this.drumHolds.values()) gates |= mask;
+    const next = (this.registers[0x0e] & 0xe0) | gates;
+    if (next !== this.registers[0x0e]) this.write(0x0e, next);
+  }
+
+  private drumGate(voice: number, value: boolean) {
+    const drum = DRUMS.find(item => item.voice === voice);
+    if (!drum || !this.rhythmMode()) return;
+    const mask = 1 << drum.bit;
+    this.drumLatches = (this.drumLatches & ~mask) | (value ? mask : 0);
+    this.refreshDrumGates();
+  }
+
+  private editRegister(address: number, byte: number, mask: number) {
+    if (address === 0x0e) {
+      if ((byte ^ this.registers[address]) & 32) {
+        this.drumHolds.clear();
+        this.melodyRegisters = null;
+      }
+      const editedGates = mask & 31;
+      this.drumLatches = (this.drumLatches & ~editedGates) | (byte & editedGates);
+    }
+    this.write(address, byte);
+  }
+
+  private bulk(field: BulkField, source: number) {
+    const count = this.channelCount();
+    const drums = field === 'VOL' && this.rhythmMode();
+    const drum = drums ? DRUMS.find(item => item.voice === source) : undefined;
+    if (!drum && (source < 0 || source >= count)) return;
+    const address = field === 'SUS' ? 0x20 : 0x30;
+    const mask = field === 'INST' ? 0xf0 : field === 'VOL' ? 0x0f : 0x20;
+    const value = drum ? (this.registers[drum.address] >> drum.shift) & 15 : this.registers[address + source] & mask;
+    for (let channel = 0; channel < count; channel++) {
+      this.write(address + channel, (this.registers[address + channel] & ~mask) | value);
+    }
+    if (drums) {
+      for (const drum of DRUMS) {
+        this.write(drum.address, (this.registers[drum.address] & ~(15 << drum.shift)) | (value << drum.shift));
+      }
+    }
   }
 
   private mode(rhythm: boolean) {
-    if (this.chip !== 'YM2413' || Boolean(this.registers[0x0e] & 32) === rhythm) return;
-    const addresses = [0x16, 0x17, 0x18, 0x26, 0x27, 0x28, 0x36, 0x37, 0x38];
+    if (this.chip !== 'YM2413' || this.rhythmMode() === rhythm) return;
+    this.drumHolds.clear();
+    this.drumLatches = 0;
     if (rhythm) {
-      this.melodyRegisters = addresses.map(address => this.registers[address]);
+      this.melodyRegisters = Uint8Array.from(RHYTHM_CHANNEL_REGISTERS, address => this.registers[address]);
       for (let channel = 6; channel < 9; channel++) {
         this.gate(channel, false);
         this.owners[channel] = undefined;
       }
       this.write(0x0e, 0x20);
       const defaults = [0x20, 0x50, 0xc0, 0x05, 0x05, 0x01, 0x04, 0x54, 0x45];
-      addresses.forEach((address, index) => this.write(address, defaults[index]));
+      RHYTHM_CHANNEL_REGISTERS.forEach((address, index) => this.write(address, defaults[index]));
     } else {
       this.write(0x0e, 0);
-      this.melodyRegisters?.forEach((value, index) => this.write(addresses[index], index >= 3 && index <= 5 ? value & 0xef : value));
+      this.melodyRegisters?.forEach((value, index) => this.write(RHYTHM_CHANNEL_REGISTERS[index], index >= 3 && index <= 5 ? value & 0xef : value));
       this.melodyRegisters = null;
     }
   }
 
-  private restore(state: ManualState) {
+  private remember() {
+    this.session.activeChip = this.chip;
+    this.session.banks[this.chip] = {
+      chip: this.chip, clock: this.clock, registers: this.registers.slice(), melodyRegisters: this.melodyRegisters,
+    };
+  }
+
+  private restore(state: RegisterState) {
     this.powerOn(state.chip, state.clock);
-    this.write(0x0e, state.registers[0x0e] & 32);
+    this.melodyRegisters = state.melodyRegisters;
+    this.write(0x0e, state.registers[0x0e] & 0xe0);
     for (let address = 0; address < 64; address++) {
-      if (address === 0x0e || canonicalAddress(address) !== address) continue;
-      const byte = address >= 0x20 && address <= 0x28 ? state.registers[address] & 0xef : state.registers[address];
-      this.write(address, byte);
+      if (address !== 0x0e && canonicalAddress(address) === address) this.write(address, state.registers[address]);
     }
+    this.drumLatches = state.registers[0x0e] & 31;
+    this.write(0x0e, state.registers[0x0e]);
   }
 
   command(command: Command) {
@@ -200,9 +284,9 @@ export class Engine {
       this.pending = this.pending.filter(write => write.kind !== 'note' && write.kind !== 'drum');
     }
     if (command.kind === 'reset') this.pending.length = 0;
-    if (command.kind === 'song' || command.kind === 'configure') this.flush();
+    if (command.kind === 'song' || command.kind === 'configure' || command.kind === 'import') this.flush();
     if (this.align && this.transport === 'manual' &&
-        ['field', 'delta', 'toggle', 'fnum', 'mode', 'note', 'drum', 'gate'].includes(command.kind)) {
+        ['field', 'delta', 'toggle', 'fnum', 'mode', 'note', 'drum', 'drum-gate', 'gate', 'bulk'].includes(command.kind)) {
       this.pending.push(command);
       return;
     }
@@ -218,7 +302,7 @@ export class Engine {
     switch (command.kind) {
       case 'gain': this.gain = command.gain; return;
       case 'song': {
-        this.manualState ??= { chip: this.chip, clock: this.clock, registers: this.registers.slice() };
+        if (this.transport === 'manual') this.remember();
         this.song = command.song;
         this.loop = command.loop;
         this.position = 0;
@@ -233,27 +317,40 @@ export class Engine {
         else if (this.transport === 'paused') this.transport = 'playing';
         return;
       case 'song-stop':
-        if (this.manualState) this.restore(this.manualState);
-        this.manualState = null;
+        if (this.transport === 'manual') return;
+        this.restore(silence(this.session.banks[this.session.activeChip]));
         this.song = null;
         this.position = 0;
         this.transport = 'manual';
+        return;
+      case 'import':
+        if (this.transport === 'manual') this.remember();
+        this.restore(command.state);
+        this.song = null;
+        this.position = 0;
+        this.transport = 'manual';
+        this.settingsRevision++;
         return;
     }
     if (this.transport !== 'manual') return;
 
     switch (command.kind) {
       case 'configure': {
-        const sameChip = this.chip === command.chip;
-        const state = this.registers.slice();
-        this.restore({ chip: command.chip, clock: command.clock, registers: state });
-        if (!sameChip) this.melodyRegisters = null;
+        this.remember();
+        const state = this.session.banks[command.chip];
+        this.restore(silence({ ...state, clock: command.clock ?? state.clock }));
+        this.settingsRevision++;
         return;
       }
       case 'reset':
-        this.powerOn(this.chip, this.clock);
-        this.melodyRegisters = null;
-        this.initializePatch();
+        this.restore({ ...defaultRegisterState(this.chip), clock: this.clock });
+        this.settingsRevision++;
+        return;
+      case 'bulk':
+        if (command.chip === this.chip) {
+          this.bulk(command.field, command.source);
+          this.settingsRevision++;
+        }
         return;
       case 'field':
       case 'delta': {
@@ -261,23 +358,30 @@ export class Engine {
         const old = this.registers[address];
         const value = command.kind === 'field' ? command.value : ((old & command.mask) >> command.shift) + command.amount;
         const limited = Math.max(0, Math.min(command.mask >> command.shift, value));
-        this.write(address, (old & ~command.mask) | ((limited << command.shift) & command.mask));
+        this.editRegister(address, (old & ~command.mask) | ((limited << command.shift) & command.mask), command.mask);
+        this.settingsRevision++;
         return;
       }
       case 'toggle': {
         const address = canonicalAddress(command.address);
-        this.write(address, this.registers[address] ^ command.mask);
+        this.editRegister(address, this.registers[address] ^ command.mask, command.mask);
+        this.settingsRevision++;
         return;
       }
       case 'fnum': {
         const channel = command.channel;
         const current = this.registers[0x10 + channel] | ((this.registers[0x20 + channel] & 1) << 8);
         this.setFnum(channel, command.value ?? (current + (command.amount ?? 0)));
+        this.settingsRevision++;
         return;
       }
-      case 'mode': this.mode(command.rhythm); return;
+      case 'mode':
+        this.mode(command.rhythm);
+        this.settingsRevision++;
+        return;
       case 'note': this.note(command.id, command.note, command.down, command.preferred); return;
-      case 'drum': this.drum(command.voice, command.down); return;
+      case 'drum': this.drum(command.voice, command.down, command.id ?? String(command.voice)); return;
+      case 'drum-gate': this.drumGate(command.voice, command.value); return;
       case 'gate':
         this.owners[command.channel] = undefined;
         this.gate(command.channel, command.value);
@@ -285,7 +389,8 @@ export class Engine {
       case 'release':
         this.owners.forEach((owner, channel) => { if (owner) this.gate(channel, false); });
         this.owners.fill(undefined);
-        if (this.registers[0x0e] & 31) this.write(0x0e, this.registers[0x0e] & 0xe0);
+        this.drumHolds.clear();
+        this.refreshDrumGates();
         return;
     }
   }
@@ -326,10 +431,11 @@ export class Engine {
         const base = index * (VOICES + 1);
         output[offset + index] = block[base] * this.gain;
         for (let voice = 0; voice < VOICES; voice++) {
-          this.scope[voice * SCOPE_LENGTH + this.scopeCursor] = block[base + voice + 1];
+          this.scope[voice * SCOPE_HISTORY + this.scopeCursor] = block[base + voice + 1];
         }
-        this.scopeCursor = (this.scopeCursor + 1) % SCOPE_LENGTH;
+        this.scopeCursor = (this.scopeCursor + 1) % SCOPE_HISTORY;
       }
+      this.scopeFrames = Math.min(SCOPE_HISTORY, this.scopeFrames + count);
       offset += count;
       if (frameLocked) {
         this.untilFrame -= count;
@@ -342,11 +448,15 @@ export class Engine {
   }
 
   snapshot(): Snapshot {
+    if (this.transport === 'manual') this.remember();
     for (let slot = 0; slot < this.envelopes.length; slot++) this.envelopes[slot] = this.core.envelope(slot);
     return {
       chip: this.chip, clock: this.clock, registers: this.registers.slice(),
       revisions: this.revisions.slice(), drums: this.drums.slice(), envelopes: this.envelopes.slice(),
-      scope: this.scope.slice(), scopeCursor: this.scopeCursor, position: this.position, transport: this.transport,
+      scope: this.scope.slice(), scopeCursor: this.scopeCursor, scopeFrames: this.scopeFrames, scopeEpoch: this.scopeEpoch,
+      position: this.position, transport: this.transport, drumLatches: this.drumLatches,
+      settingsRevision: this.settingsRevision,
+      session: { activeChip: this.session.activeChip, banks: { ...this.session.banks } },
     };
   }
 }

@@ -2,14 +2,18 @@ import './style.css';
 import workletUrl from './worklet.ts?worker&url';
 import { layout } from './layout.ts';
 import {
-  AUDIO_RATE, CLOCK_MAX, CLOCK_MIN, DEFAULT_CLOCK, DEFAULT_PATCH, DRUMS, KEY_NOTES, PALETTE, VOICES,
+  AUDIO_RATE, CLOCK_MAX, CLOCK_MIN, DRUMS, KEY_NOTES, PALETTE, VOICES,
   canonicalAddress, frequency, hex, nearestNote, noteFrequency, noteName, readBlock, readFnum, registerAllowed, type Chip,
 } from './opll.ts';
 import {
   CHANNEL_SHORTCUTS, FIELDS, OP_FIELDS, OP_SHORTCUTS, OP_SWITCHES, OP_SWITCH_LABELS,
-  bitField, operatorAddress, type AddressField, type Field,
+  bitField, instrumentName, isBulkField, operatorAddress, type AddressField, type Field,
 } from './fields.ts';
-import { SCOPE_LENGTH, type Command, type Snapshot } from './engine.ts';
+import { SCOPE_HISTORY, type Command, type Snapshot } from './engine.ts';
+import {
+  defaultSession, exportRegisters, importRegisters, restoreSession, saveSession,
+  type RegisterState, type SessionState,
+} from './register-state.ts';
 import { durationLabel, readVgm, type Song } from './vgm.ts';
 import { demoSong } from './demo.ts';
 import { drawEnvelope, drawScope } from './graphs.ts';
@@ -23,14 +27,32 @@ function get<T extends HTMLElement = HTMLElement>(selector: string): T {
 const all = <T extends HTMLElement = HTMLElement>(selector: string) => Array.from(document.querySelectorAll<T>(selector));
 get('#workbench').innerHTML = layout;
 
-const initialRegisters = new Uint8Array(64);
-initialRegisters.set(DEFAULT_PATCH);
-initialRegisters.fill(4, 0x30, 0x39);
-let state: Snapshot = {
-  chip: 'YM2413', clock: DEFAULT_CLOCK, registers: initialRegisters, revisions: new Uint32Array(64),
-  drums: new Uint32Array(5), envelopes: new Uint16Array(18).fill(127), scope: new Float32Array(VOICES * SCOPE_LENGTH),
-  scopeCursor: 0, position: 0, transport: 'manual',
-};
+function loadSession() {
+  try { return restoreSession(window.localStorage); }
+  catch { return defaultSession(); }
+}
+
+function initialSnapshot(session: SessionState): Snapshot {
+  const { chip, clock, registers } = session.banks[session.activeChip];
+  return {
+    chip, clock, registers, revisions: new Uint32Array(64), drums: new Uint32Array(5),
+    envelopes: new Uint16Array(18).fill(127), scope: new Float32Array(VOICES * SCOPE_HISTORY),
+    scopeCursor: 0, scopeFrames: 0, scopeEpoch: 0, position: 0, transport: 'manual',
+    drumLatches: registers[0x0e] & 31, settingsRevision: 0, session,
+  };
+}
+let state = initialSnapshot(loadSession());
+let stagedImport: RegisterState | null = null;
+let saveTimer = 0;
+
+function persist() {
+  window.clearTimeout(saveTimer);
+  saveTimer = 0;
+  try { saveSession(window.localStorage, state.session); }
+  catch { /* The workbench remains available when browser storage is disabled. */ }
+}
+window.addEventListener('pagehide', persist);
+document.addEventListener('visibilitychange', () => { if (document.hidden) persist(); });
 
 const audioStart = get<HTMLButtonElement>('#audio-start');
 const audioStatus = get('#audio-status');
@@ -73,8 +95,10 @@ function startAudio() {
   starting = (async () => {
     const [module] = await Promise.all([getModule(), context.audioWorklet.addModule(workletUrl), resumed]);
     const processor = new AudioWorkletNode(context, 'opll-workbench', {
-      numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { module },
+      numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1],
+      processorOptions: { module, session: state.session, imported: stagedImport },
     });
+    stagedImport = null;
     processor.port.onmessage = ({ data }: MessageEvent<Snapshot>) => receive(data);
     processor.onprocessorerror = () => {
       processor.disconnect();
@@ -140,7 +164,6 @@ const rawForm = get<HTMLFormElement>('#raw-editor');
 const drumGlow = new Float64Array(5);
 const rowGlow = new Float64Array(64);
 const keyboard = get('#keyboard');
-const keyboardScroll = get('#keyboard-scroll');
 const piano = new Map<number, HTMLButtonElement>();
 const keyboardNames: Record<string, string> = {
   ShiftLeft: 'L⇧', ShiftRight: 'R⇧', KeyC: 'C/F', Comma: ',', Period: '.', Slash: '/', Semicolon: ';',
@@ -157,6 +180,38 @@ function voiceName(voice: number) {
   return voice < 9 ? 'CH ' + String(voice + 1).padStart(2, '0') : DRUMS[voice - 9].name;
 }
 
+function bindSelect(select: HTMLSelectElement, commit: () => void) {
+  const returnFocus = () => get('#synth').focus({ preventScroll: true });
+  select.addEventListener('change', () => {
+    commit();
+    returnFocus();
+  });
+
+  if (!CSS.supports('selector(select:open)')) return;
+  let watching = false;
+  const watch = () => {
+    if (watching) return;
+    watching = true;
+    requestAnimationFrame(() => {
+      if (select === document.activeElement && select.matches(':open')) requestAnimationFrame(check);
+      else watching = false;
+    });
+  };
+  const check = () => {
+    if (select === document.activeElement && select.matches(':open')) {
+      requestAnimationFrame(check);
+      return;
+    }
+    watching = false;
+    // Choosing the current option closes the native picker without a change event.
+    if (select === document.activeElement) returnFocus();
+  };
+  select.addEventListener('pointerdown', event => { if (event.button === 0) watch(); });
+  select.addEventListener('keydown', event => {
+    if (['Enter', 'Space', 'F4'].includes(event.code) || (event.altKey && event.code === 'ArrowDown')) watch();
+  });
+}
+
 interface BoundControl {
   field: Field;
   element: HTMLElement;
@@ -166,6 +221,7 @@ interface BoundControl {
   inputs: HTMLInputElement[];
   options: HTMLSelectElement | null;
   buttons: HTMLButtonElement[];
+  bulk: HTMLButtonElement | null;
 }
 const controls: BoundControl[] = all<HTMLElement>('[data-field]').map(element => {
   const operator = element.dataset.operator === undefined ? undefined : Number(element.dataset.operator);
@@ -173,7 +229,9 @@ const controls: BoundControl[] = all<HTMLElement>('[data-field]').map(element =>
   const control = {
     field, element, operator, tip: element.querySelector<HTMLElement>('.field-tip')!, badge: element.querySelector<HTMLElement>('.key-hint')!,
     inputs: Array.from(element.querySelectorAll<HTMLInputElement>('input')),
-    options: element.querySelector<HTMLSelectElement>('select'), buttons: Array.from(element.querySelectorAll<HTMLButtonElement>('button')),
+    options: element.querySelector<HTMLSelectElement>('select'),
+    buttons: Array.from(element.querySelectorAll<HTMLButtonElement>('.widget button')),
+    bulk: element.querySelector<HTMLButtonElement>('[data-apply-all]'),
   };
   control.inputs.forEach(input => {
     const commit = () => {
@@ -204,7 +262,13 @@ const controls: BoundControl[] = all<HTMLElement>('[data-field]').map(element =>
       });
     }
   });
-  control.options?.addEventListener('change', () => updateField(field.key, operator, Number(control.options!.value)));
+  const select = control.options;
+  if (select) bindSelect(select, () => updateField(field.key, operator, Number(select.value)));
+  control.bulk?.addEventListener('click', () => {
+    if (state.transport === 'manual' && isBulkField(field.key) && fieldVisible(field.key)) {
+      send({ kind: 'bulk', chip: state.chip, field: field.key, source: selected });
+    }
+  });
   control.buttons.forEach(button => button.addEventListener('click', () => {
     const value = field.style === 'switch' ? Number(button.getAttribute('aria-checked') !== 'true') : Number(button.dataset.value);
     updateField(field.key, operator, value);
@@ -221,15 +285,22 @@ function addressFor(key: string, op?: number): AddressField | undefined {
   if (key === 'INST') return bitField(0x30 + channel(), 4, 15);
   if (key === 'BLOCK') return bitField(0x20 + channel(), 1, 7);
   if (key === 'SUS') return bitField(0x20 + channel(), 5, 1);
-  if (key === 'KEY') return bitField(0x20 + channel(), 4, 1);
+  if (key === 'KEY') {
+    const drum = drumForSelection();
+    return drum ? bitField(0x0e, drum.bit, 1) : bitField(0x20 + channel(), 4, 1);
+  }
 }
 
-function fieldVisible(key: string) { return !drumForSelection() || !['INST', 'KEY', 'SUS'].includes(key); }
+function fieldVisible(key: string) { return !drumForSelection() || !['INST', 'SUS'].includes(key); }
 
 function updateField(key: string, op: number | undefined, value: number, delta = false) {
   if (state.transport !== 'manual' || !fieldVisible(key)) return;
   if (key === 'FNUM') send({ kind: 'fnum', channel: channel(), ...(delta ? { amount: value } : { value }) });
-  else if (key === 'KEY') send({ kind: 'gate', channel: channel(), value: Boolean(value) });
+  else if (key === 'KEY') {
+    const drum = drumForSelection();
+    send(drum ? { kind: 'drum-gate', voice: drum.voice, value: Boolean(value) }
+      : { kind: 'gate', channel: channel(), value: Boolean(value) });
+  }
   else {
     const field = addressFor(key, op);
     if (field) send(delta ? { kind: 'delta', ...field, amount: value } : { kind: 'field', ...field, value });
@@ -238,18 +309,22 @@ function updateField(key: string, op: number | undefined, value: number, delta =
 
 function refreshControls() {
   for (const control of controls) {
-    const { field, operator: op, element, tip, badge, options, inputs, buttons } = control;
+    const { field, operator: op, element, tip, badge, options, inputs, buttons, bulk } = control;
     const address = addressFor(field.key, op);
-    const value = address ? (state.registers[address.address] & address.mask) >> address.shift : readFnum(state.registers, channel());
     const visible = fieldVisible(field.key);
     const locked = state.transport !== 'manual';
+    const drumGate = field.key === 'KEY' && drumForSelection();
+    const data = address && drumGate && !locked ? state.drumLatches : address && state.registers[address.address];
+    const value = address ? ((data ?? 0) & address.mask) >> address.shift : readFnum(state.registers, channel());
     element.hidden = !visible;
+    if (bulk) bulk.disabled = locked;
     let registerTip = '0x' + hex(0x10 + channel()) + '[7:0] 与 0x' + hex(0x20 + channel()) + '[0]';
     if (address) {
       const highest = 31 - Math.clz32(address.mask);
       registerTip = '0x' + hex(address.address) + '[' + (highest === address.shift ? highest : highest + ':' + address.shift) + ']';
     }
-    const fullTip = field.description + ' · ' + registerTip;
+    const description = drumGate ? drumGate.name + '的手动触发位。开关锁定触发位，鼓声按自身包络衰减。' : field.description;
+    const fullTip = description + ' · ' + registerTip;
     if (tip.textContent !== fullTip) tip.textContent = fullTip;
     const shortcut = (op === undefined ? CHANNEL_SHORTCUTS : OP_SHORTCUTS).find(pair => pair[4] === field.key);
     const label = shortcut ? shortcut[2] + ' / ' + shortcut[3] : op !== undefined ? OP_SWITCH_LABELS[field.key] ?? '' : '';
@@ -262,10 +337,10 @@ function refreshControls() {
       if (input.type === 'range') input.style.setProperty('--fill', (value / field.max * 100) + '%');
     });
     if (options) {
-      const bank = state.chip === 'VRC7' && field.key === 'INST' ? 'vrc7' : 'default';
+      const bank = field.key === 'INST' ? state.chip : 'common';
       if (options.dataset.bank !== bank) {
-        options.replaceChildren(...(field.options ?? []).map((option, index) =>
-          new Option(index + ' · ' + (bank === 'vrc7' && index > 0 ? 'VRC7 预置' : option), String(index))));
+        options.replaceChildren(...Array.from({ length: field.max + 1 }, (_, index) =>
+          new Option(index + ' · ' + (field.key === 'INST' ? instrumentName(state.chip, index) : field.options?.[index]), String(index))));
         options.dataset.bank = bank;
       }
       if (options.disabled !== locked) options.disabled = locked;
@@ -320,10 +395,10 @@ function renderMode() {
   const hz = frequency(readFnum(state.registers, channel()), readBlock(state.registers, channel()), state.clock);
   const note = nearestNote(hz);
   const instrument = state.registers[0x30 + channel()] >> 4;
-  const instLabel = drumForSelection() ? ('共享 CH ' + (channel() + 1)) : (instrument ? '预置 ' + instrument : '自定义音色');
+  const instLabel = drumForSelection() ? ('共享 CH ' + (channel() + 1)) : instrumentName(state.chip, instrument);
   get('#selected-summary').textContent = voiceName(selected) + ' · ' + instLabel +
     (note === null ? '' : ' · ' + noteName(note) + ' / ' + hz.toFixed(2) + ' Hz');
-  tabs.forEach((tab, index) => tab.setAttribute('aria-pressed', String(index === operator)));
+  tabs.forEach(tab => tab.setAttribute('aria-pressed', String(Number(tab.dataset.selectOp) === operator)));
   const locked = state.transport !== 'manual';
   all<HTMLButtonElement>('[data-chip]').forEach(button => {
     button.setAttribute('aria-pressed', String(button.dataset.chip === state.chip));
@@ -346,8 +421,6 @@ const drumKeys = new Map<string, number>(DRUMS.map(drum => [drum.keyboard, drum.
 
 function buildKeyboard() {
   if (keyboardClock === state.clock) return;
-  const previous = keyboardScroll.scrollLeft;
-  const initial = keyboardClock === 0;
   keyboardClock = state.clock;
   piano.clear();
   keyboard.replaceChildren();
@@ -379,15 +452,7 @@ function buildKeyboard() {
     if (!black) white++;
   }
   keyboard.style.setProperty('--whites', String(white));
-  if (initial) jumpKeyboard('middle');
-  else keyboardScroll.scrollLeft = previous;
 }
-
-function jumpKeyboard(target: string) {
-  if (target === 'middle') keyboardScroll.scrollLeft = Math.max(0, (piano.get(53)?.offsetLeft ?? 0) - 88);
-  else keyboardScroll.scrollLeft = target === 'low' ? 0 : keyboardScroll.scrollWidth;
-}
-all<HTMLButtonElement>('[data-scroll]').forEach(button => button.addEventListener('click', () => jumpKeyboard(button.dataset.scroll!)));
 
 function renderPerformance(timestamp: number) {
   buildKeyboard();
@@ -449,6 +514,18 @@ function fieldGroup(address: number, bit: number) {
   if (address === 0x0f && bit < 4) return 'TEST' + bit;
   return '';
 }
+function bitLabel(address: number, group: string) {
+  if (address === 0x0e && group !== 'RHYTHM') return 'KEY ON · ' + group;
+  if (address < 0x10) return group;
+  const channel = address & 15;
+  const rhythmChannel = isRhythm() && channel >= 6;
+  if (rhythmChannel && address >= 0x30) return 'VOL · ' + group;
+  const owner = rhythmChannel
+    ? DRUMS.filter(drum => drum.channel === channel).map(drum => drum.code).join(' / ')
+    : 'CH' + (channel + 1);
+  return (group.startsWith('FNUM') ? 'F-Number' : group) + ' · ' + owner;
+}
+
 const groupStyle: Record<string, string> = {
   FNUM: 'pitch', BLOCK: 'pitch2', KEY: 'gate', SUS: 'gate', VOL: 'volume', INST: 'instrument',
   MULT: 'pitch', KSL: 'pitch2', TL: 'volume', FB: 'instrument', WAVE: 'instrument',
@@ -491,14 +568,14 @@ function renderRegisters(timestamp: number) {
       }
       const group = valid ? fieldGroup(effective, bit) : '';
       const family = group.replace(/[0-9]+$/, '');
-      const shortName = group.startsWith('FNUM') ? 'F-Number · CH ' + (Number(group.slice(4)) + 1) : group;
+      const shortName = group ? bitLabel(effective, group) : '保留';
       const link = !group || family === 'FNUM' ? group : group + '-' + effective + (group === 'WAVE' ? '-' + bit : '');
       button.dataset.group = link;
       button.dataset.color = groupStyle[family] ?? '';
       button.disabled = !group || locked;
       if (group) button.setAttribute('aria-pressed', String(next === '1'));
       else button.removeAttribute('aria-pressed');
-      const title = addrTitle + ' · bit ' + bit + ' · ' + (shortName || '保留') +
+      const title = addrTitle + ' · bit ' + bit + ' · ' + shortName +
         (family === 'TEST' ? ' · ' + testDescriptions[bit] : '');
       if (button.title !== title) {
         button.title = title;
@@ -530,6 +607,50 @@ rawForm.addEventListener('submit', event => {
   event.preventDefault();
   if (!rawValue.reportValidity()) return;
   send({ kind: 'field', ...bitField(selectedRegister, 0, 255), value: Number.parseInt(rawValue.value, 16) });
+});
+const registerImport = get<HTMLInputElement>('#register-import');
+const registerFileStatus = get('#register-file-status');
+
+function showRegisterStatus(message: string, error = false) {
+  registerFileStatus.textContent = message;
+  registerFileStatus.hidden = false;
+  registerFileStatus.classList.toggle('error', error);
+}
+
+registerImport.addEventListener('change', async () => {
+  const file = registerImport.files?.[0];
+  registerImport.value = '';
+  if (!file) return;
+  try {
+    const imported = importRegisters(await file.text());
+    if (!node && !starting) {
+      const session = {
+        activeChip: imported.chip,
+        banks: { ...state.session.banks, [imported.chip]: imported },
+      };
+      stagedImport = imported;
+      state = initialSnapshot(session);
+      persist();
+      render();
+    } else {
+      send({ kind: 'import', state: imported });
+    }
+    showRegisterStatus('已导入 ' + imported.chip + ' 寄存器');
+  } catch (error) {
+    showRegisterStatus(error instanceof Error ? '导入失败 · ' + error.message : '导入失败', true);
+  }
+});
+get('#register-export').addEventListener('click', () => {
+  const json = exportRegisters({
+    chip: state.chip, clock: state.clock, registers: state.registers,
+    melodyRegisters: state.transport === 'manual' ? state.session.banks[state.chip].melodyRegisters : null,
+  });
+  const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'opll-' + state.chip.toLowerCase() + '-registers.json';
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 });
 let lastGroup = '';
 function linkBits(target: EventTarget | null, hovering: boolean) {
@@ -598,7 +719,7 @@ function requestEnvelope() {
   waitingEnvelope = { id: ++envelopeId, patch, clock: state.clock, chip: state.chip, ...pitch, flags, gateMs };
   runEnvelope();
 }
-rangeGate.addEventListener('change', requestEnvelope);
+bindSelect(rangeGate, requestEnvelope);
 
 function renderGraphs(force = false) {
   for (const voice of activeVoices()) {
@@ -609,17 +730,26 @@ function renderGraphs(force = false) {
     tile.classList.toggle('has-gate', gate);
     tile.setAttribute('aria-pressed', String(selected === voice));
     const tag = tile.querySelector<HTMLElement>('.scope-value')!;
+    const instrument = tile.querySelector<HTMLElement>('.scope-instrument')!;
+    const name = voice < 9 ? instrumentName(state.chip, state.registers[0x30 + voice] >> 4) : '';
+    if (name !== instrument.textContent) {
+      instrument.textContent = name;
+      if (name) instrument.title = name;
+    }
     const hz = voice < 9 && gate ? frequency(readFnum(state.registers, voice), readBlock(state.registers, voice), state.clock) : 0;
     const note = nearestNote(hz);
     tag.textContent = voice >= 9 ? (gate ? 'ON' : '') : note !== null ? noteName(note) : '';
   }
   if (force || renderedEnvelopeId !== envelopeResult?.id) {
     renderedEnvelopeId = envelopeResult?.id;
-    canvasEnvelope.forEach((canvas, index) =>
-      drawEnvelope(canvas, index === 0 ? envelopeResult?.mod : envelopeResult?.car, envelopeResult?.gateMs ?? 0, index));
+    canvasEnvelope.forEach(canvas => {
+      const op = Number(canvas.dataset.adsr);
+      drawEnvelope(canvas, op === 0 ? envelopeResult?.mod : envelopeResult?.car, envelopeResult?.gateMs ?? 0, op);
+    });
   }
   const states = ['起音', '衰减', '维持', '释放', '阻尼', '等待'];
-  all<HTMLElement>('[data-eg]').forEach((element, op) => {
+  all<HTMLElement>('[data-eg]').forEach(element => {
+    const op = Number(element.dataset.eg);
     const word = state.envelopes[channel() * 2 + op];
     const attenuation = word & 127;
     const label = attenuation === 127 ? '静音' : states[word >> 8] ?? '松键';
@@ -670,7 +800,7 @@ function renderPlayer() {
 
 all<HTMLButtonElement>('[data-chip]').forEach(button => button.addEventListener('click', () => {
   const chip = button.dataset.chip as Chip;
-  if (chip !== state.chip) send({ kind: 'configure', chip, clock: state.clock });
+  if (chip !== state.chip) send({ kind: 'configure', chip });
 }));
 all<HTMLButtonElement>('[data-mode]').forEach(button => button.addEventListener('click', () => {
   send({ kind: 'mode', rhythm: button.dataset.mode === 'rhythm' });
@@ -719,8 +849,8 @@ function pressNote(id: string, note: number) {
 }
 function pressDrum(id: string, voice: number) {
   if (held.has(id) || !isRhythm() || state.transport !== 'manual') return;
-  held.set(id, { kind: 'drum', voice, down: false });
-  send({ kind: 'drum', voice, down: true });
+  held.set(id, { kind: 'drum', voice, down: false, id });
+  send({ kind: 'drum', voice, down: true, id });
 }
 function release(id: string) {
   const command = held.get(id);
@@ -811,7 +941,12 @@ function receive(snapshot: Snapshot) {
   const now = performance.now();
   snapshot.drums.forEach((count, index) => { if (count !== state.drums[index]) drumGlow[index] = now + 110; });
   snapshot.revisions.forEach((count, address) => { if (count !== state.revisions[address]) rowGlow[address] = now + 160; });
+  const shouldSave = snapshot.settingsRevision !== state.settingsRevision;
   state = snapshot;
+  if (shouldSave) {
+    window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(persist, 220);
+  }
   requestRender();
 }
 function render(force = false) {

@@ -1,3 +1,6 @@
+import type { BulkField } from './engine.ts';
+import type { Chip } from './opll.ts';
+
 export type FieldType = 'range' | 'segments' | 'select' | 'switch';
 export interface Field {
   key: string;
@@ -8,10 +11,49 @@ export interface Field {
   options?: readonly string[];
 }
 export const MULTIPLIERS = [0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 12, 12, 15, 15];
-export const INSTRUMENTS = [
+const YM2413_INSTRUMENTS = [
   '自定义', '小提琴', '吉他', '钢琴', '长笛', '单簧管', '双簧管', '小号',
   '风琴', '圆号', '合成音色', '拨弦键琴', '颤音琴', '合成贝司', '原声贝司', '电吉他',
 ];
+
+// Preset numbering and English names follow the NESdev VRC7 audio table.
+export const VRC7_INSTRUMENTS = [
+  { zh: '自定义', en: 'Custom Patch' },
+  { zh: '嗡鸣钟', en: 'Buzzy Bell' },
+  { zh: '吉他', en: 'Guitar' },
+  { zh: '沃利策电钢琴', en: 'Wurly' },
+  { zh: '长笛', en: 'Flute' },
+  { zh: '单簧管', en: 'Clarinet' },
+  { zh: '合成音色', en: 'Synth' },
+  { zh: '小号', en: 'Trumpet' },
+  { zh: '风琴', en: 'Organ' },
+  { zh: '钟铃', en: 'Bells' },
+  { zh: '颤音键盘', en: 'Vibes' },
+  { zh: '颤音琴', en: 'Vibraphone' },
+  { zh: '合奏', en: 'Tutti' },
+  { zh: '无品贝司', en: 'Fretless' },
+  { zh: '合成贝司', en: 'Synth Bass' },
+  { zh: '扫频音色', en: 'Sweep' },
+] as const;
+
+const INSTRUMENTS: Record<Chip, readonly string[]> = {
+  YM2413: YM2413_INSTRUMENTS,
+  VRC7: VRC7_INSTRUMENTS.map(instrument => instrument.zh),
+};
+
+export function instrumentName(chip: Chip, number: number) {
+  return INSTRUMENTS[chip][number];
+}
+
+export const BULK_LABELS: Record<BulkField, string> = {
+  INST: '乐器',
+  VOL: 'VOL 衰减',
+  SUS: 'SUS 松键',
+};
+
+export function isBulkField(key: string): key is BulkField {
+  return Object.hasOwn(BULK_LABELS, key);
+}
 
 export const FIELDS: Field[] = [
   { key: 'FNUM', label: 'F-Number', max: 511, style: 'range',
@@ -20,7 +62,7 @@ export const FIELDS: Field[] = [
     description: '3 位八度字段。F-Number 相同时，每增加 1，参考基频翻倍。也会影响键位电平和速率缩放。' },
   { key: 'VOL', label: 'VOL 衰减', max: 15, style: 'range',
     description: '芯片的输出衰减。0 最响，数值越大越弱。节奏模式中每个鼓有独立的衰减字段。' },
-  { key: 'INST', label: '音色', max: 15, style: 'select', options: INSTRUMENTS,
+  { key: 'INST', label: '音色', max: 15, style: 'select',
     description: '0 使用芯片共享的自定义音色。1–15 选择片内预置。VRC7 使用它自己的预置表。' },
   { key: 'SUS', label: 'SUS 松键', max: 1, style: 'switch',
     description: '通道级松键延音选项。开启后使用芯片规定的固定释放速率，可延长许多音色的尾音。' },
