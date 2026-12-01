@@ -1,7 +1,7 @@
 import { DRUMS, hex, PALETTE, VOICES } from './opll.ts';
 import { FIELDS, OP_FIELDS, isBulkField, type Field } from './fields.ts';
 import type { MessageKey } from './messages.ts';
-import { A4_MIN, A4_MAX, SCOPE_MIN_MS, SCOPE_MAX_MS } from './preferences.ts';
+import { A4_MIN, A4_MAX, MASTER_VOLUME_MAX, SCOPE_MIN_MS, SCOPE_MAX_MS } from './preferences.ts';
 import { ENVELOPE_HOLD_MAX_MS, ENVELOPE_AXIS_MAX_MS } from './envelope.ts';
 
 const text = (key: MessageKey) => '<span data-i18n="' + key + '"></span>';
@@ -97,7 +97,7 @@ export const layout = `
       <div class="setting"><span class="setting-label" data-i18n="mode"></span><div class="segments" id="mode-choices" data-i18n-label="playMode">
         <button type="button" data-mode="melody" aria-pressed="true" data-i18n="melody"></button><button type="button" data-mode="rhythm" aria-pressed="false" data-i18n="rhythm"></button>
       </div></div>
-      <div class="setting"><label class="setting-label" for="gain" data-i18n="masterVolume"></label><div class="gain-control"><input id="gain" type="range" min="0" max="100" value="100"><output id="gain-val">100%</output></div></div>
+      <div class="setting"><label class="setting-label" for="gain" data-i18n="masterVolume"></label><div class="gain-control"><input id="gain" type="range" min="0" max="${MASTER_VOLUME_MAX}" value="100"><output id="gain-val">100%</output></div></div>
     </div>
     <details class="settings">
       <summary data-i18n="settings"></summary>

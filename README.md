@@ -22,7 +22,7 @@ npm.cmd run dev
 
 ## Settings and playback
 
-Master Volume defaults to 100%. Settings include A4 tuning (440 Hz by default), a shared oscilloscope window (2–100 ms, with an 11.6 ms default), an operator view, and English or Simplified Chinese. The browser remembers these preferences, the manually selected chip, and each chip’s register bank. Key-on and drum trigger bits are cleared on reload.
+Master Volume ranges from 0% to 200% and defaults to 100%. At 200%, the mixed signal is doubled and peaks above full scale are clipped. Settings include A4 tuning (440 Hz by default), a shared oscilloscope window (2–100 ms, with an 11.6 ms default), an operator view, and English or Simplified Chinese. The browser remembers these preferences, the manually selected chip, and each chip’s register bank. Key-on and drum trigger bits are cleared on reload.
 
 The operator graphs fit the preview hold and any audible release tail on a shared axis. The dashed line marks preview key-off. The preview hold is saved. An axis maximum entered by hand applies until the preview changes or the page reloads.
 

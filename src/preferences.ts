@@ -18,6 +18,7 @@ export const A4_MAX = 600;
 export const SCOPE_MIN_MS = 2;
 export const SCOPE_MAX_MS = 100;
 export const DEFAULT_SCOPE_SAMPLES = 512;
+export const MASTER_VOLUME_MAX = 200;
 
 export const DEFAULT_PREFERENCES: Readonly<Preferences> = {
   gain: 100, a4: DEFAULT_A4, scopeMs: 11.6, patchView: 'channel', language: 'en', envelopeHoldMs: 350,
@@ -37,7 +38,7 @@ export function loadPreferences(storage: Pick<Storage, 'getItem'>): Preferences 
     if (!saved) return defaults;
     const { gain, a4, scopeMs, patchView, language, envelopeHoldMs } = saved;
     return {
-      gain: typeof gain === 'number' && gain >= 0 && gain <= 100 ? gain : defaults.gain,
+      gain: typeof gain === 'number' && gain >= 0 && gain <= MASTER_VOLUME_MAX ? gain : defaults.gain,
       a4: typeof a4 === 'number' && a4 >= A4_MIN && a4 <= A4_MAX ? a4 : defaults.a4,
       scopeMs: typeof scopeMs === 'number' && scopeMs >= SCOPE_MIN_MS && scopeMs <= SCOPE_MAX_MS ? scopeMs : defaults.scopeMs,
       patchView: patchView === 'custom' ? patchView : defaults.patchView,

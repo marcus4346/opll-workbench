@@ -309,14 +309,16 @@ test('application preferences restore independently and keep valid defaults', ()
   const values = new Map();
   const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
   assert.deepEqual(loadPreferences(storage), DEFAULT_PREFERENCES);
-  const custom = { gain: 0, a4: 415.5, scopeMs: 88, patchView: 'custom', language: 'zh-CN', envelopeHoldMs: 543 };
+  const custom = { gain: 200, a4: 415.5, scopeMs: 88, patchView: 'custom', language: 'zh-CN', envelopeHoldMs: 543 };
   savePreferences(storage, custom);
   assert.deepEqual(loadPreferences(storage), custom);
   assert.equal(restoreSession(storage).activeChip, 'YM2413');
-  savePreferences(storage, { ...custom, a4: -1, scopeMs: 1000, patchView: '?', envelopeHoldMs: 0 });
+  savePreferences(storage, { ...custom, gain: 0, a4: -1, scopeMs: 1000, patchView: '?', envelopeHoldMs: 0 });
   assert.deepEqual(loadPreferences(storage), { ...DEFAULT_PREFERENCES, gain: 0, language: 'zh-CN' });
   savePreferences(storage, { gain: 72, language: 'zh-CN' });
   assert.deepEqual(loadPreferences(storage), { ...DEFAULT_PREFERENCES, gain: 72, language: 'zh-CN' });
+  savePreferences(storage, { gain: 201 });
+  assert.deepEqual(loadPreferences(storage), DEFAULT_PREFERENCES);
 });
 
 test('alternate A4 tunes new notes and labels original VGM pitches without retuning the song', () => {
@@ -357,6 +359,25 @@ test('resizing the scope preserves rendering and global mute only affects the mi
   const alignment = alignScope(waveform, undefined, length);
   assert.ok(alignment.triggered);
   assert.ok(Math.abs(scopeSample(waveform, alignment.start + (length - 1) / 2) - alignment.level) < 1e-6);
+});
+
+test('master volume doubles the mix at 200 percent and clips only above full scale', () => {
+  const render = (gain, count) => {
+    const engine = create();
+    engine.command({ kind: 'gain', gain });
+    for (let channel = 0; channel < count; channel++) press(engine, 'C4-' + channel, 60);
+    const output = new Float32Array(4096);
+    engine.render(output);
+    return { output, scope: engine.snapshot().scope };
+  };
+  for (const count of [1, 9]) {
+    const unity = render(1, count);
+    const doubled = render(2, count);
+    assert.deepEqual(doubled.output, unity.output.map(sample => Math.max(-1, Math.min(1, sample * 2))));
+    assert.deepEqual(doubled.scope, unity.scope);
+    assert.equal(doubled.output.includes(1), count === 9);
+    assert.equal(doubled.output.includes(-1), count === 9);
+  }
 });
 
 test('the preset tables used by the inspector match the bundled WASM', () => {

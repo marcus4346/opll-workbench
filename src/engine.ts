@@ -404,7 +404,8 @@ export class Engine {
       const block = this.core.render(count);
       for (let index = 0; index < count; index++) {
         const base = index * (VOICES + 1);
-        output[offset + index] = block[base] * this.gain;
+        const sample = block[base] * this.gain;
+        output[offset + index] = Math.max(-1, Math.min(1, sample));
         for (let voice = 0; voice < VOICES; voice++) {
           this.scope[voice * historyLength + this.scopeCursor] = block[base + voice + 1];
         }

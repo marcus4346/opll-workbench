@@ -962,9 +962,8 @@ get<HTMLInputElement>('#clock').addEventListener('change', event => {
 const gainInput = get<HTMLInputElement>('#gain');
 const gainOutput = get('#gain-val');
 function renderGain() {
-  const percent = gainInput.value + '%';
-  gainOutput.textContent = percent;
-  gainInput.style.setProperty('--fill', percent);
+  gainOutput.textContent = gainInput.value + '%';
+  gainInput.style.setProperty('--fill', gainInput.valueAsNumber / Number(gainInput.max) * 100 + '%');
 }
 
 gainInput.value = String(preferences.gain);
