@@ -354,30 +354,31 @@ test('channel disables follow the chip and share only channels 1–6 between YM2
   assert.ok(Array.from({ length: 9 }, (_, voice) => !gate(engine, voice)).every(Boolean));
 });
 
-test('disabling a voice cuts even audio buffered for resampling and leaves other voices intact', () => {
+test('disabling a sounding voice produces the same release as a manual key-off', () => {
   const engine = create();
   const reference = create();
-  press(engine, 'muted', 60);
   for (const instance of [engine, reference]) {
+    press(instance, 'released', 60);
     instance.command({ kind: 'note', id: 'kept', note: 67, down: true, preferred: 1 });
     instance.render(new Float32Array(4096));
   }
-  press(engine, 'muted', 60, false);
-  engine.render(new Float32Array(20));
-  reference.render(new Float32Array(20));
   disableVoice(engine, 0);
-  const muted = new Float32Array(64);
-  const kept = new Float32Array(64);
-  engine.render(muted);
-  reference.render(kept);
-  assert.deepEqual(muted, kept);
-  assert.equal(max(engine.snapshot().scope.subarray(0, SCOPE_HISTORY)), 0);
+  press(reference, 'released', 60, false);
+  assert.equal(gate(engine, 0), false);
+  assert.equal(gate(engine, 1), true);
+  const disabled = new Float32Array(512);
+  const released = new Float32Array(512);
+  engine.render(disabled);
+  reference.render(released);
+  assert.deepEqual(disabled, released);
+  const snapshot = engine.snapshot();
+  assert.equal(snapshot.envelopes[1] >> 8, 3);
+  assert.ok(max(snapshot.scope.subarray(0, SCOPE_HISTORY)) > 0);
   disableVoice(engine, 0, false);
-  engine.render(muted);
-  reference.render(kept);
-  assert.deepEqual(muted, kept);
-  press(engine, 'fresh', 60);
-  assert.equal(gate(engine, 0), true);
+  engine.render(disabled);
+  reference.render(released);
+  assert.deepEqual(disabled, released);
+  assert.equal(gate(engine, 0), false);
 });
 
 test('a disabled drum cannot be keyed by its pad, its trigger bit, or the shared key', () => {
@@ -390,7 +391,7 @@ test('a disabled drum cannot be keyed by its pad, its trigger bit, or the shared
   write(engine, 0x0e, 0x29);
   write(engine, 0x27, 0x15);
   assert.equal(engine.registers[0x0e], 0x28);
-  assert.equal(engine.registers[0x27], 0x15);
+  assert.equal(engine.registers[0x27], 0x05);
   engine.render(new Float32Array(512));
   let snapshot = engine.snapshot();
   assert.equal(snapshot.envelopes[14] & 127, 127);
@@ -405,6 +406,54 @@ test('a disabled drum cannot be keyed by its pad, its trigger bit, or the shared
   engine.render(new Float32Array(256));
   snapshot = engine.snapshot();
   assert.ok(max(snapshot.scope.subarray(10 * SCOPE_HISTORY, 11 * SCOPE_HISTORY)) > 0);
+});
+
+test('disabling one drum already held by a shared key releases it without retriggering the other', () => {
+  const engine = create();
+  engine.command({ kind: 'mode', rhythm: true });
+  write(engine, 0x27, 0x15);
+  engine.render(new Float32Array(512));
+  const before = engine.snapshot();
+  assert.ok((before.envelopes[14] & 127) < 127);
+  assert.ok((before.envelopes[15] & 127) < 127);
+  disableVoice(engine, 10);
+  const after = engine.snapshot();
+  assert.equal(after.registers[0x27], 0x05);
+  assert.equal(after.registers[0x0e], 0x28);
+  assert.equal(after.envelopes[14] >> 8, 3);
+  assert.equal(after.envelopes[15], before.envelopes[15]);
+  assert.deepEqual(after.drums, before.drums);
+});
+
+test('VGM shared keys and individual triggers keep the enabled drum on until both sources release', () => {
+  for (const [address, disabled, individual] of [[0x27, 10, 0x08], [0x28, 13, 0x04]]) {
+    const engine = create();
+    disableVoice(engine, disabled);
+    const song = parseVgm(fixture([
+      0x51, 0x0e, 0x20, 0x51, address, 0x15, 0x61, 0x00, 0x02,
+      0x51, 0x0e, 0x20 | individual, 0x51, address, 0x17, 0x61, 0x00, 0x02,
+      0x51, address, 0x07, 0x61, 0x00, 0x02,
+      0x51, 0x0e, 0x20, 0x61, 0x00, 0x02,
+      0x51, address, 0x17, 0x62, 0x66,
+    ]).buffer);
+    engine.command({ kind: 'song', song, loop: false });
+    const block = new Float32Array(512);
+    engine.render(block);
+    assert.equal(engine.registers[address], 0x05);
+    assert.equal(engine.registers[0x0e], 0x20 | individual);
+    disableVoice(engine, disabled, false);
+    engine.render(block);
+    assert.equal(engine.registers[address], 0x07);
+    assert.equal(engine.registers[0x0e], 0x20 | individual);
+    engine.render(block);
+    assert.equal(engine.registers[address], 0x07);
+    assert.equal(engine.registers[0x0e], 0x20 | individual);
+    engine.render(block);
+    assert.equal(engine.registers[0x0e], 0x20);
+    engine.render(new Float32Array(1));
+    assert.equal(engine.registers[address], 0x17);
+    assert.equal(engine.registers[0x0e], 0x20);
+  }
 });
 
 test('VGM pitch writes cannot revive a disabled note before the next recorded key edge', () => {

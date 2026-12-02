@@ -6,9 +6,10 @@
 
 ## 启动
 
-安装 Node.js 24 或 26 后，在项目目录运行以下命令，再打开终端显示的本地地址。
+安装 Git 和 Node.js 24 或 26 后，在项目目录运行以下命令，再打开终端显示的本地地址。首次克隆也可以用 `git clone --recurse-submodules` 一并取得 emu2413。
 
 ```powershell
+git submodule update --init
 npm.cmd ci
 npm.cmd run dev
 ```
@@ -23,7 +24,7 @@ npm.cmd run dev
 
 - 点「启用音频」或直接按演奏键。V 是 C4，左右 Shift 分别是 F3、C5。YM2413 节奏模式用空格踩底鼓，另外四种鼓用方向键。
 - 寄存器位图显示各地址最后写入的值。点位元可切换该位，也可以选中地址后提交十六进制字节。寄存器可导入或导出 JSON，VGM 播放时导出的是当前现场。
-- 每个示波器都有通道开关。禁用时立即静音，并屏蔽手动及 VGM 的触发。重新启用后等下一次触发才发声。浏览器分别保存 YM2413 和 VRC7 的开关状态，YM2413 前六路在旋律和节奏模式下共用。
+- 每个示波器都有通道开关。禁用时发送 Key Off，让芯片自然播放释放尾音，同时屏蔽手动与 VGM 的新触发。重新启用后等下一次触发才发声。浏览器分别保存 YM2413 和 VRC7 的开关状态，YM2413 前六路在旋律和节奏模式下共用。
 - 选定声部即可查看音色参数。内置音色只读。在设置中选「始终显示自定义音色」，可以随时编辑共享音色。控件旁会显示可用的快捷键。
 - 音色、VOL 和 SUS 各有「全部」按钮，可将当前值应用到所选芯片的所有旋律通道。节奏模式下，批量应用 VOL 也会更新五个鼓的衰减。
 
@@ -48,4 +49,4 @@ npm.cmd run build
 node scripts/build-wasm.mjs D:\path\to\wasi-sdk-29
 ```
 
-[emu2413](https://github.com/digital-sound-antiques/emu2413/tree/01e190e16480cc957ac9895100884aaba39ca2bc) 的源码和 MIT 许可位于 `vendor/emu2413`。界面展示的预置音色参数来自同一份源码的音色表。
+根目录的 `emu2413/` 子模块锁定上游源码版本，WASM 和界面展示的预置音色都来自这个版本。静态包附有 `emu2413-LICENSE.txt`。[上游 C 源码](https://github.com/digital-sound-antiques/emu2413/blob/01e190e16480cc957ac9895100884aaba39ca2bc/emu2413.c) · [头文件](https://github.com/digital-sound-antiques/emu2413/blob/01e190e16480cc957ac9895100884aaba39ca2bc/emu2413.h) · [随包 MIT 许可](public/emu2413-LICENSE.txt)

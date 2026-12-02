@@ -6,9 +6,10 @@ OPLL Workbench is a browser-based register editor and polyphonic instrument for 
 
 ## Run locally
 
-With Node.js 24 or 26 installed, run these commands and open the local URL printed by Vite.
+With Git and Node.js 24 or 26 installed, run these commands in the checkout and open the local URL printed by Vite. For a fresh clone, `git clone --recurse-submodules` also fetches emu2413.
 
 ```powershell
+git submodule update --init
 npm.cmd ci
 npm.cmd run dev
 ```
@@ -23,7 +24,7 @@ For a local build check, run `npm run preview` and open `http://127.0.0.1:4173/`
 
 - Select **Enable Audio** or play a note on the keyboard. V plays C4. Left Shift plays F3 and right Shift plays C5. In YM2413 rhythm mode, Space triggers the bass drum and the arrow keys trigger the other four drums.
 - The Register Map shows the last byte written to each address. Toggle a bit directly or select an address and write a hex byte. Import or export register snapshots as JSON. During playback, an export captures the current VGM state.
-- Each oscilloscope has a channel enable switch. Disabling a voice cuts it immediately and blocks key-on from both manual controls and VGM. Re-enabling waits for a new trigger. The browser saves the switches separately for YM2413 and VRC7. YM2413 voices 1–6 share their switches across melody and rhythm modes.
+- Each oscilloscope has a channel enable switch. Disabling a voice sends key-off, lets the chip play its release tail, and blocks new triggers from both manual controls and VGM. Re-enabling waits for a new trigger. The browser saves the switches separately for YM2413 and VRC7. YM2413 voices 1–6 share their switches across melody and rhythm modes.
 - Select a voice to inspect its patch. ROM patches are read-only. Choose **Always show custom patch** in Settings to edit the shared patch while any voice is selected. The key hints next to editable controls show their shortcuts.
 - Use **All** next to Instrument, VOL, or SUS to apply that setting across the active chip. In YM2413 rhythm mode, applying VOL also changes the five drum levels.
 
@@ -48,4 +49,4 @@ The web build uses the bundled `public/emu2413.wasm`. If you modify the native b
 node scripts/build-wasm.mjs D:\path\to\wasi-sdk-29
 ```
 
-The bundled [emu2413 source and MIT license](https://github.com/digital-sound-antiques/emu2413/tree/01e190e16480cc957ac9895100884aaba39ca2bc) are in `vendor/emu2413`. The web build reads its preset table for the operator inspector.
+The `emu2413/` submodule pins the upstream emulator used for the WASM build and the operator inspector’s preset table. The static build bundles the MIT notice as `emu2413-LICENSE.txt`. [Upstream C source](https://github.com/digital-sound-antiques/emu2413/blob/01e190e16480cc957ac9895100884aaba39ca2bc/emu2413.c) · [Header](https://github.com/digital-sound-antiques/emu2413/blob/01e190e16480cc957ac9895100884aaba39ca2bc/emu2413.h) · [Bundled MIT notice](public/emu2413-LICENSE.txt)

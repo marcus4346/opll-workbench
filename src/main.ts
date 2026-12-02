@@ -4,7 +4,7 @@ import { layout } from './layout.ts';
 import {
   AUDIO_RATE, CLOCK_MAX, CLOCK_MIN, DRUMS, KEY_NOTES, PALETTE, UI_REFRESH_LIMIT, VOICES,
   canonicalAddress, frequency, hex, keyboardCode, nearestNote, noteFrequency, noteName, noteRegisters,
-  readBlock, readFnum, registerAllowed, registerGateVoices, type Chip,
+  readBlock, readDrumKey, readFnum, registerAllowed, registerGateVoices, type Chip,
 } from './opll.ts';
 import {
   CHANNEL_SHORTCUTS, FIELDS, OP_FIELDS, OP_SHORTCUTS, OP_SWITCHES, OP_SWITCH_LABELS,
@@ -202,6 +202,10 @@ const registerRows = all<HTMLElement>('.reg-row[data-register]').map(element => 
 }));
 const rawValue = get<HTMLInputElement>('#raw-value');
 const rawForm = get<HTMLFormElement>('#raw-editor');
+const rawAddress = get('#raw-address');
+const rawWrite = get<HTMLButtonElement>('#raw-editor button');
+let rawEditorContext = '';
+let rawDraft: 'editing' | { revision: number } | undefined;
 const drumGlow = new Float64Array(5);
 const rowGlow = new Float64Array(64);
 const pendingBitChanges = new Uint8Array(64);
@@ -576,10 +580,9 @@ function renderPerformance(timestamp: number) {
     activePitches.set(note, voices);
   });
 
-  const flags = state.registers[0x0e];
   drumButtons.forEach((button, index) => {
     const on = isRhythm() && !voiceDisabled(DRUMS[index].voice) &&
-      (Boolean(flags & (1 << DRUMS[index].bit)) || timestamp < drumGlow[index]);
+      (readDrumKey(state.registers, DRUMS[index]) || timestamp < drumGlow[index]);
     button.classList.toggle('sounding', on);
     button.setAttribute('aria-pressed', String(on));
   });
@@ -626,6 +629,23 @@ const groupStyle: Record<string, string> = {
 };
 const testDescriptions = ['test0', 'test1', 'test2', 'test3'] as const;
 let registerLayout = '';
+
+function renderRawRegisterEditor() {
+  const address = canonicalAddress(selectedRegister);
+  const valid = registerAllowed(address, state.chip);
+  const editable = valid && state.transport === 'manual';
+  const context = state.chip + ':' + isRhythm() + ':' + selectedRegister;
+  const writeReceived = rawDraft && rawDraft !== 'editing' && rawDraft.revision !== state.revisions[address];
+  if (!editable || context !== rawEditorContext || writeReceived) rawDraft = undefined;
+  rawEditorContext = context;
+  const label = '0x' + hex(selectedRegister);
+  if (rawAddress.textContent !== label) rawAddress.textContent = label;
+  rawValue.disabled = rawWrite.disabled = !editable;
+  if (!rawDraft) {
+    const current = valid ? hex(state.registers[address]) : '';
+    if (rawValue.value !== current) rawValue.value = current;
+  }
+}
 
 function renderRegisters(timestamp: number) {
   const locked = state.transport !== 'manual';
@@ -687,30 +707,33 @@ function renderRegisters(timestamp: number) {
     }
   }
   pendingBitChanges.fill(0);
-  const address = canonicalAddress(selectedRegister);
-  const valid = registerAllowed(address, state.chip);
-  get('#raw-address').textContent = '0x' + hex(selectedRegister);
-  rawValue.disabled = locked || !valid;
-  get<HTMLButtonElement>('#raw-editor button').disabled = rawValue.disabled;
-  if (rawValue !== document.activeElement || locked) rawValue.value = valid ? hex(state.registers[address]) : '';
+  renderRawRegisterEditor();
 }
 get('#registers').addEventListener('click', event => {
   const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button');
   if (!button) return;
   if (button.dataset.selectRegister !== undefined) {
     selectedRegister = Number(button.dataset.selectRegister);
+    renderRawRegisterEditor();
     requestRender();
   }
   if (button.dataset.bit !== undefined) {
     const address = Number(button.closest<HTMLElement>('[data-register]')?.dataset.register);
     selectedRegister = address;
+    rawDraft = undefined;
+    renderRawRegisterEditor();
     send({ kind: 'toggle', address, mask: 1 << Number(button.dataset.bit) });
   }
 });
+rawValue.addEventListener('input', () => { rawDraft = 'editing'; });
 rawForm.addEventListener('submit', event => {
   event.preventDefault();
-  if (!rawValue.reportValidity()) return;
-  send({ kind: 'field', ...bitField(selectedRegister, 0, 255), value: Number.parseInt(rawValue.value, 16) });
+  renderRawRegisterEditor();
+  if (rawValue.disabled || !rawValue.reportValidity()) return;
+  const value = Number.parseInt(rawValue.value, 16);
+  rawDraft = { revision: state.revisions[canonicalAddress(selectedRegister)] };
+  rawValue.value = hex(value);
+  send({ kind: 'field', ...bitField(selectedRegister, 0, 255), value });
 });
 const registerImport = get<HTMLInputElement>('#register-import');
 const registerFileStatus = get('#register-file-status');
@@ -729,6 +752,7 @@ registerImport.addEventListener('change', async () => {
   if (!file) return;
   try {
     const imported = importRegisters(await file.text());
+    rawDraft = undefined;
     if (!node && !starting) {
       const session = {
         activeChip: imported.chip,
@@ -887,7 +911,7 @@ function renderGraphs(force = false) {
     drawScope(canvas, state, voice);
     const disabled = voiceDisabled(voice);
     const gate = !disabled && (voice < 9 ? Boolean(state.registers[0x20 + voice] & 16) :
-      Boolean(state.registers[0x0e] & (1 << DRUMS[voice - 9].bit)));
+      readDrumKey(state.registers, DRUMS[voice - 9]));
     const tile = scopeTiles[voice];
     const toggle = scopeSwitches[voice];
     const label = t('voiceEnabled', { name: voiceName(voice) });
@@ -1095,7 +1119,10 @@ function applyLanguage() {
   requestRender(true);
 }
 
-get('#reset').addEventListener('click', () => send({ kind: 'reset' }));
+get('#reset').addEventListener('click', () => {
+  rawDraft = undefined;
+  send({ kind: 'reset' });
+});
 
 const held = new Map<string, Command>();
 const timers = new Map<string, number>();

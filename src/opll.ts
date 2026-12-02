@@ -17,6 +17,11 @@ export const DRUMS = [
   { code: 'TOM', bit: 2, voice: 12, channel: 8, address: 0x38, shift: 4, keyboard: 'ArrowDown', label: '↓', slot: 0 },
   { code: 'CYM', bit: 1, voice: 13, channel: 8, address: 0x38, shift: 0, keyboard: 'ArrowUp', label: '↑', slot: 1 },
 ] as const;
+
+export function readDrumKey(registers: Uint8Array, drum: (typeof DRUMS)[number]) {
+  return Boolean((registers[0x0e] & (1 << drum.bit)) || (registers[0x20 + drum.channel] & 16));
+}
+
 const DRUM_VOICE_MASKS = [0, 0, 0, 0, 0];
 const RHYTHM_VOICE_MASKS = [0, 0, 0];
 for (const { bit, channel, voice } of DRUMS) {

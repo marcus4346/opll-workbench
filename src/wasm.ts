@@ -7,7 +7,6 @@ interface CoreExports {
   workbench_new: (clock: number, rate: number, type: number) => number;
   workbench_delete: (handle: number) => void;
   workbench_write: (handle: number, address: number, value: number) => void;
-  workbench_mute: (handle: number, mask: number) => void;
   workbench_buffer: () => number;
   workbench_render: (handle: number, frames: number) => void;
   workbench_envelope: (handle: number, slot: number) => number;
@@ -36,7 +35,6 @@ export class Core {
   }
 
   write(address: number, value: number) { this.wasm.workbench_write(this.handle, address, value); }
-  mute(mask: number) { this.wasm.workbench_mute(this.handle, mask); }
 
   render(frames: number) {
     this.wasm.workbench_render(this.handle, frames);
