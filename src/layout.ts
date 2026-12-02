@@ -145,7 +145,7 @@ export const layout = `
       </section>
       <section class="panel player" data-i18n-label="vgm">
         <div class="panel-heading"><div><h2 data-i18n="vgm"></h2><p id="song-name"></p></div><label for="file" class="quiet file-label" data-i18n="openFile"></label>
-          <input type="file" class="visually-hidden" id="file" accept=".vgm,.vgz,application/gzip"></div>
+          <input type="file" class="visually-hidden" id="file" accept=".vgm,.vgz"></div>
         <div class="play-time"><span id="elapsed">0:00</span><progress id="position" value="0" max="1" data-i18n-label="progress"></progress><span id="duration">0:00</span></div>
         <div class="player-actions"><button type="button" id="play" class="primary" disabled></button><button type="button" id="stop" data-i18n="stop" disabled></button>
           <label class="check-control"><input type="checkbox" id="loop" disabled>${text('loop')}</label>
@@ -162,7 +162,7 @@ export const layout = `
           <input id="raw-value" class="number hex-input" maxlength="2" value="21" data-i18n-label="registerByte" pattern="[0-9a-fA-F]{1,2}" required>
           <button type="submit" class="quiet" data-i18n="write"></button></form>
         <label for="register-import" class="quiet file-label" data-i18n="importRegisters"></label>
-        <input type="file" class="visually-hidden" id="register-import" accept=".json,application/json">
+        <input type="file" class="visually-hidden" id="register-import" accept=".json">
         <button type="button" class="quiet" id="register-export" data-i18n="exportRegisters"></button>
       </div>
     </div>

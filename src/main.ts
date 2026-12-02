@@ -1157,10 +1157,17 @@ function stopRepeat(code: string) {
   if (timers.has(code)) window.clearTimeout(timers.get(code));
   timers.delete(code);
 }
-function bindPointer(container: HTMLElement, selector: string, start: (id: string, target: HTMLElement) => void) {
+function bindPointer(
+  container: HTMLElement, selector: string, start: (id: string, target: HTMLElement) => void, focusPanel?: HTMLElement,
+) {
   container.addEventListener('pointerdown', event => {
     const target = (event.target as HTMLElement).closest<HTMLButtonElement>(selector);
     if (!target || target.disabled || event.button !== 0) return;
+    if (focusPanel) {
+      event.preventDefault();
+      focusPanel.focus({ preventScroll: true });
+      focusPanel.classList.add('hide-focus-ring');
+    }
     const id = 'pointer-' + event.pointerId;
     target.setPointerCapture(event.pointerId);
     start(id, target);
@@ -1178,7 +1185,7 @@ function bindPointer(container: HTMLElement, selector: string, start: (id: strin
     window.setTimeout(() => release(id), 140);
   });
 }
-bindPointer(keyboard, '[data-note]', (id, target) => pressNote(id, Number(target.dataset.note)));
+bindPointer(keyboard, '[data-note]', (id, target) => pressNote(id, Number(target.dataset.note)), get('#performance'));
 bindPointer(get('#drums'), '[data-drum]', (id, target) => pressDrum(id, Number(target.dataset.drum)));
 
 let clickedPanel: Element | null = null;
