@@ -110,6 +110,8 @@ export const layout = `
         <input id="a4" class="number" type="number" min="${A4_MIN}" max="${A4_MAX}" step="any">
         <label for="scope-window" data-i18n="scopeWindow"></label>
         <input id="scope-window" class="number" type="number" min="${SCOPE_MIN_MS}" max="${SCOPE_MAX_MS}" step="any">
+        <label for="envelope-gate" data-i18n="previewGate"></label>
+        <input id="envelope-gate" class="number" type="number" min="1" max="${ENVELOPE_HOLD_MAX_MS}" step="1">
         <label for="patch-view" data-i18n="operatorView"></label>
         <select id="patch-view"><option value="channel" data-i18n="followChannel"></option><option value="custom" data-i18n="editCustom"></option></select>
         <div class="chip-clock-settings">
@@ -129,13 +131,11 @@ export const layout = `
       <div class="channel-controls">${topFields}</div>
       <div class="patch-heading">
         <h3><span id="patch-name"></span> <span class="patch-id" id="patch-source"></span></h3>
-        <div class="envelope-controls">
-          <label for="envelope-gate">${text('previewGate')} <input id="envelope-gate" class="number" type="number" min="1" max="${ENVELOPE_HOLD_MAX_MS}" step="1"></label>
-          <label for="envelope-axis">${text('envelopeAxis')} <input id="envelope-axis" class="number" type="number" min="1" max="${ENVELOPE_AXIS_MAX_MS}" step="1"></label>
-        </div>
       </div>
       <p class="envelope-limit" id="envelope-limit" data-i18n="envelopeLimited" hidden></p>
-      <div class="shared-fields">${sharedFields}</div>
+      <div class="shared-fields">${sharedFields}
+        <label class="envelope-axis" for="envelope-axis">${text('envelopeAxis')} <input id="envelope-axis" class="number" type="number" min="1" max="${ENVELOPE_AXIS_MAX_MS}" step="1"></label>
+      </div>
       <div class="operators" id="operators">${operator(1, 'carrier')}${operator(0, 'modulator')}</div>
     </section>
     <div class="monitor-stack">

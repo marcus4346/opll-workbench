@@ -477,7 +477,7 @@ function renderMode() {
   get('#patch-name').textContent = rom ? (drum ? drumName(drum.code) : instLabel) : t('customPatch');
   get('#patch-source').textContent = rom ? t('romPatch') : '0x00–0x07';
   get('#operators').classList.toggle('single-operator', singleSlot != null);
-  get('.shared-fields').hidden = singleSlot != null;
+  get('.shared-fields').classList.toggle('axis-only', singleSlot != null);
   if (singleSlot != null) operator = singleSlot;
   tabs.forEach(tab => {
     const op = Number(tab.dataset.selectOp);
@@ -954,7 +954,9 @@ const play = get<HTMLButtonElement>('#play');
 const stop = get<HTMLButtonElement>('#stop');
 const position = get<HTMLProgressElement>('#position');
 function updateSongLabels() {
-  get('#song-name').textContent = song ? (demoLoaded ? t('demoTitle') : song.name) : t('vgmPrompt');
+  const name = get('#song-name');
+  name.textContent = song ? (demoLoaded ? t('demoTitle') : song.name) : t('vgmPrompt');
+  name.title = name.textContent;
   get('#song-status').textContent = songLoadError?.() ?? (song
     ? [song.chip, song.otherChips ? t('onlyOpll') : '', song.dual ? t('firstOpll') : ''].filter(Boolean).join(' · ')
     : '');
