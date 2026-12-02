@@ -19,6 +19,8 @@ const max = data => data.reduce((peak, sample) => Math.max(peak, Math.abs(sample
 const gate = (engine, channel) => (engine.registers[0x20 + channel] & 16) !== 0;
 const press = (engine, id, note, down = true) => engine.command({ kind: 'note', id, note, down, preferred: 0 });
 const write = (engine, address, value) => engine.command({ kind: 'field', address, mask: 255, shift: 0, value });
+const disableVoice = (engine, voice, disabled = true) =>
+  engine.command({ kind: 'voice-disabled', chip: engine.chip, voice, disabled });
 
 function fixture(commands, { clock = DEFAULT_CLOCK, loop = -1 } = {}) {
   const data = new Uint8Array(64 + commands.length);
@@ -309,16 +311,141 @@ test('application preferences restore independently and keep valid defaults', ()
   const values = new Map();
   const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
   assert.deepEqual(loadPreferences(storage), DEFAULT_PREFERENCES);
-  const custom = { gain: 200, a4: 415.5, scopeMs: 88, patchView: 'custom', language: 'zh-CN', envelopeHoldMs: 543 };
+  const custom = { gain: 200, a4: 415.5, scopeMs: 88, patchView: 'custom', language: 'zh-CN', envelopeHoldMs: 543,
+    disabledVoices: { YM2413: 0x2017, VRC7: 0x10 } };
   savePreferences(storage, custom);
   assert.deepEqual(loadPreferences(storage), custom);
   assert.equal(restoreSession(storage).activeChip, 'YM2413');
-  savePreferences(storage, { ...custom, gain: 0, a4: -1, scopeMs: 1000, patchView: '?', envelopeHoldMs: 0 });
+  savePreferences(storage, { ...custom, gain: 0, a4: -1, scopeMs: 1000, patchView: '?', envelopeHoldMs: 0,
+    disabledVoices: { YM2413: -1, VRC7: 64 } });
   assert.deepEqual(loadPreferences(storage), { ...DEFAULT_PREFERENCES, gain: 0, language: 'zh-CN' });
   savePreferences(storage, { gain: 72, language: 'zh-CN' });
   assert.deepEqual(loadPreferences(storage), { ...DEFAULT_PREFERENCES, gain: 72, language: 'zh-CN' });
   savePreferences(storage, { gain: 201 });
   assert.deepEqual(loadPreferences(storage), DEFAULT_PREFERENCES);
+});
+
+test('channel disables follow the chip and share only channels 1–6 between YM2413 modes', () => {
+  const engine = new Engine(new Core(module), undefined, { YM2413: 1 | (1 << 6) | (1 << 10), VRC7: 2 });
+  press(engine, 'a', 60);
+  assert.equal(gate(engine, 0), false);
+  assert.equal(gate(engine, 1), true);
+  write(engine, 0x29, 0x3d);
+  assert.equal(engine.registers[0x20], 0x2d);
+  engine.command({ kind: 'mode', rhythm: true });
+  write(engine, 0x20, 0x19);
+  assert.equal(engine.registers[0x20], 0x09);
+  write(engine, 0x0e, 0x31);
+  assert.equal(engine.registers[0x0e], 0x30);
+  engine.command({ kind: 'configure', chip: 'VRC7' });
+  press(engine, 'b', 60);
+  assert.equal(gate(engine, 0), true);
+  write(engine, 0x21, 0x19);
+  assert.equal(engine.registers[0x21], 0x09);
+  engine.command({ kind: 'configure', chip: 'YM2413' });
+  assert.equal(engine.registers[0x0e] & 32, 32);
+  write(engine, 0x0e, 0x21);
+  assert.equal(engine.registers[0x0e], 0x20);
+  engine.command({ kind: 'mode', rhythm: false });
+  write(engine, 0x26, 0x1b);
+  assert.equal(engine.registers[0x26], 0x0b);
+  for (let voice = 0; voice < 9; voice++) disableVoice(engine, voice);
+  press(engine, 'ignored', 64);
+  assert.ok(Array.from({ length: 9 }, (_, voice) => !gate(engine, voice)).every(Boolean));
+});
+
+test('disabling a voice cuts even audio buffered for resampling and leaves other voices intact', () => {
+  const engine = create();
+  const reference = create();
+  press(engine, 'muted', 60);
+  for (const instance of [engine, reference]) {
+    instance.command({ kind: 'note', id: 'kept', note: 67, down: true, preferred: 1 });
+    instance.render(new Float32Array(4096));
+  }
+  press(engine, 'muted', 60, false);
+  engine.render(new Float32Array(20));
+  reference.render(new Float32Array(20));
+  disableVoice(engine, 0);
+  const muted = new Float32Array(64);
+  const kept = new Float32Array(64);
+  engine.render(muted);
+  reference.render(kept);
+  assert.deepEqual(muted, kept);
+  assert.equal(max(engine.snapshot().scope.subarray(0, SCOPE_HISTORY)), 0);
+  disableVoice(engine, 0, false);
+  engine.render(muted);
+  reference.render(kept);
+  assert.deepEqual(muted, kept);
+  press(engine, 'fresh', 60);
+  assert.equal(gate(engine, 0), true);
+});
+
+test('a disabled drum cannot be keyed by its pad, its trigger bit, or the shared key', () => {
+  const engine = create();
+  engine.command({ kind: 'mode', rhythm: true });
+  disableVoice(engine, 10);
+  engine.command({ kind: 'drum', voice: 10, down: true });
+  engine.command({ kind: 'drum-gate', voice: 10, value: true });
+  assert.equal(engine.registers[0x0e], 0x20);
+  write(engine, 0x0e, 0x29);
+  write(engine, 0x27, 0x15);
+  assert.equal(engine.registers[0x0e], 0x28);
+  assert.equal(engine.registers[0x27], 0x15);
+  engine.render(new Float32Array(512));
+  let snapshot = engine.snapshot();
+  assert.equal(snapshot.envelopes[14] & 127, 127);
+  assert.equal(max(snapshot.scope.subarray(10 * SCOPE_HISTORY, 11 * SCOPE_HISTORY)), 0);
+  assert.ok(max(snapshot.scope.subarray(11 * SCOPE_HISTORY, 12 * SCOPE_HISTORY)) > 0);
+  disableVoice(engine, 10, false);
+  engine.render(new Float32Array(512));
+  assert.equal(engine.snapshot().envelopes[14] & 127, 127);
+  write(engine, 0x27, 0x05);
+  engine.command({ kind: 'drum', voice: 10, down: true });
+  assert.equal(engine.registers[0x0e] & 1, 1);
+  engine.render(new Float32Array(256));
+  snapshot = engine.snapshot();
+  assert.ok(max(snapshot.scope.subarray(10 * SCOPE_HISTORY, 11 * SCOPE_HISTORY)) > 0);
+});
+
+test('VGM pitch writes cannot revive a disabled note before the next recorded key edge', () => {
+  const engine = create();
+  disableVoice(engine, 0);
+  const song = parseVgm(fixture([
+    0x51, 0x30, 0x10, 0x51, 0x10, 0x20, 0x51, 0x20, 0x15, 0x61, 0x00, 0x02,
+    0x51, 0x20, 0x17, 0x61, 0x00, 0x02,
+    0x51, 0x20, 0x07, 0x61, 0x00, 0x02,
+    0x51, 0x20, 0x17, 0x61, 0x00, 0x10, 0x66,
+  ]).buffer);
+  engine.command({ kind: 'song', song, loop: false });
+  const block = new Float32Array(512);
+  engine.render(block);
+  assert.equal(engine.registers[0x20], 0x05);
+  assert.equal(max(block), 0);
+  disableVoice(engine, 0, false);
+  engine.render(block);
+  assert.equal(engine.registers[0x20], 0x07);
+  assert.equal(max(block), 0);
+  engine.render(block);
+  assert.equal(gate(engine, 0), false);
+  const audible = new Float32Array(2048);
+  engine.render(audible);
+  assert.equal(gate(engine, 0), true);
+  assert.ok(max(audible) > 0);
+});
+
+test('register snapshots retain transient VGM flips even when the byte returns to its old value', () => {
+  const engine = create();
+  const song = parseVgm(fixture([
+    0x51, 0x10, 0x02, 0x70, 0x51, 0x19, 0x00, 0x70,
+    0x51, 0x10, 0x00, 0x62, 0x66,
+  ]).buffer);
+  engine.command({ kind: 'song', song, loop: false });
+  engine.render(new Float32Array(8));
+  const changed = engine.snapshot();
+  assert.equal(changed.registers[0x10], 0);
+  assert.equal(changed.changedBits[0x10], 2);
+  assert.equal(changed.changedBits[0x19], 0);
+  assert.equal(engine.snapshot().changedBits[0x10], 0);
 });
 
 test('alternate A4 tunes new notes and labels original VGM pitches without retuning the song', () => {

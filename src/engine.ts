@@ -1,6 +1,6 @@
 import {
-  DEFAULT_CLOCK, DRUMS, VOICES, canonicalAddress,
-  noteRegisters, registerAllowed, type Chip,
+  DEFAULT_CLOCK, DRUMS, VOICES, VOICE_MASKS, canonicalAddress,
+  noteRegisters, registerAllowed, registerGateVoices, type Chip, type DisabledVoices,
 } from './opll.ts';
 import {
   defaultRegisterState, defaultSession, RHYTHM_CHANNEL_REGISTERS, silence,
@@ -29,6 +29,7 @@ export type Command =
   | { kind: 'drum-gate'; voice: number; value: boolean }
   | { kind: 'release' }
   | { kind: 'gate'; channel: number; value: boolean }
+  | { kind: 'voice-disabled'; chip: Chip; voice: number; disabled: boolean }
   | { kind: 'song'; song: Song; loop: boolean }
   | { kind: 'song-loop'; loop: boolean }
   | { kind: 'song-toggle' }
@@ -43,6 +44,7 @@ export interface Snapshot {
   clock: number;
   registers: Uint8Array;
   revisions: Uint32Array;
+  changedBits: Uint8Array;
   drums: Uint32Array;
   envelopes: Uint16Array;
   scope: Float32Array;
@@ -59,10 +61,26 @@ export interface Snapshot {
 
 type VoiceOwner = { id: string; stamp: number };
 
+function keyedVoices(registers: Uint8Array, chip: Chip) {
+  const rhythm = Boolean(registers[0x0e] & 32);
+  let keyed = 0;
+  for (let address = 0x20; address < 0x29; address++) {
+    if (registers[address] & 16) keyed |= registerGateVoices(address, 4, rhythm);
+  }
+  if (rhythm) {
+    for (const drum of DRUMS) {
+      if (registers[0x0e] & (1 << drum.bit)) keyed |= 1 << drum.voice;
+    }
+  }
+  return keyed & VOICE_MASKS[chip];
+}
+
 export class Engine {
   private readonly core: Core;
   readonly registers = new Uint8Array(64);
   private readonly revisions = new Uint32Array(64);
+  private readonly changedBits = new Uint8Array(64);
+  private readonly songRegisters = new Uint8Array(64);
   private readonly drums = new Uint32Array(5);
   private scope = new Float32Array(VOICES * SCOPE_HISTORY);
   private scopeLength = SCOPE_LENGTH;
@@ -70,6 +88,8 @@ export class Engine {
   private readonly owners: (VoiceOwner | undefined)[] = Array(9).fill(undefined);
   private readonly envelopes = new Uint16Array(18);
   private readonly session: SessionState;
+  private readonly disabledVoices: Record<Chip, number>;
+  private mutedVoices = 0;
   private scopeCursor = 0;
   private scopeFrames = 0;
   private scopeEpoch = 0;
@@ -86,9 +106,10 @@ export class Engine {
   clock = DEFAULT_CLOCK;
   transport: Transport = 'manual';
 
-  constructor(core: Core, session = defaultSession()) {
+  constructor(core: Core, session = defaultSession(), disabledVoices: DisabledVoices = { YM2413: 0, VRC7: 0 }) {
     this.core = core;
     this.session = { activeChip: session.activeChip, banks: { ...session.banks } };
+    this.disabledVoices = { ...disabledVoices };
     this.restore(silence(session.banks[session.activeChip]));
   }
 
@@ -96,7 +117,11 @@ export class Engine {
     this.chip = chip;
     this.clock = clock;
     this.core.reset(clock, chip);
+    this.mutedVoices = this.disabledVoices[chip];
+    this.core.mute(this.mutedVoices);
     this.registers.fill(0);
+    this.changedBits.fill(0);
+    this.songRegisters.fill(0);
     this.owners.fill(undefined);
     this.drumHolds.clear();
     this.drumLatches = 0;
@@ -107,11 +132,52 @@ export class Engine {
     this.scopeEpoch++;
   }
 
-  private write(address: number, data: number) {
+  private muteVoices(mask: number) {
+    if (mask === this.mutedVoices) return;
+    this.mutedVoices = mask;
+    this.core.mute(mask);
+  }
+
+  private write(address: number, data: number, songWrite = false) {
     const effective = canonicalAddress(address);
     if (!registerAllowed(effective, this.chip)) return;
     const before = this.registers[effective];
-    const byte = data & 255;
+    let byte = data & 255;
+    if (effective === 0x0e || (effective >= 0x20 && effective <= 0x28)) {
+      // Follow the recorded gates through a mute, including pitch writes that carry KEY=1.
+      const source = songWrite ? this.songRegisters : this.registers;
+      const waiting = this.mutedVoices & ~this.disabledVoices[this.chip];
+      const previousKeys = waiting ? keyedVoices(source, this.chip) : 0;
+      if (songWrite || waiting) source[effective] = byte;
+      if (waiting) this.muteVoices(this.mutedVoices & ~(waiting & keyedVoices(source, this.chip) & ~previousKeys));
+      if (!songWrite) this.registers[effective] = before;
+      if (effective === 0x0e) {
+        for (const drum of DRUMS) {
+          if (this.mutedVoices & (1 << drum.voice)) byte &= ~(1 << drum.bit);
+        }
+      } else {
+        byte = this.filterChannelKey(effective, byte, this.rhythmMode());
+      }
+    }
+    this.writeRegister(effective, byte);
+    if (effective === 0x0e && ((before ^ byte) & 32)) {
+      // The shared keys change owners in rhythm mode. Apply the new owners' mute state.
+      for (let address = 0x26; address <= 0x28; address++) {
+        const previous = this.registers[address];
+        const key = songWrite ? this.songRegisters[address] & 16 : previous & 16;
+        const next = this.filterChannelKey(address, (previous & ~16) | key, Boolean(byte & 32));
+        if (next !== previous) this.writeRegister(address, next);
+      }
+    }
+  }
+
+  private filterChannelKey(address: number, byte: number, rhythm: boolean) {
+    const voices = registerGateVoices(address, 4, rhythm);
+    return (this.mutedVoices & voices) === voices ? byte & ~16 : byte;
+  }
+
+  private writeRegister(effective: number, byte: number) {
+    const before = this.registers[effective];
     if (effective === 0x0e && (byte & 32)) {
       DRUMS.forEach((drum, index) => {
         if (byte & (1 << drum.bit) && (!(before & 32) || !(before & (1 << drum.bit)))) this.drums[index]++;
@@ -119,6 +185,7 @@ export class Engine {
     }
     this.registers[effective] = byte;
     this.revisions[effective]++;
+    this.changedBits[effective] |= before ^ byte;
     this.core.write(effective, byte);
   }
 
@@ -140,6 +207,35 @@ export class Engine {
     this.write(0x20 + channel, (this.registers[0x20 + channel] & 0xef) | (value ? 16 : 0));
   }
 
+  private setVoiceDisabled(chip: Chip, voice: number, disabled: boolean) {
+    if (!Number.isInteger(voice) || voice < 0 || voice >= VOICES) return;
+    const mask = 1 << voice;
+    if (!(VOICE_MASKS[chip] & mask) || Boolean(this.disabledVoices[chip] & mask) === disabled) return;
+    this.disabledVoices[chip] ^= mask;
+    // Keep the output muted after re-enabling until a fresh key-on is accepted.
+    if (chip !== this.chip || !disabled) return;
+    this.muteVoices(this.mutedVoices | mask);
+    const length = this.scopeLength * 2;
+    this.scope.fill(0, voice * length, (voice + 1) * length);
+    if (voice < 9) {
+      this.owners[voice] = undefined;
+      if (voice < this.channelCount() && (this.registers[0x20 + voice] & 16)) this.gate(voice, false);
+      return;
+    }
+    const drum = DRUMS[voice - 9];
+    const trigger = 1 << drum.bit;
+    this.drumLatches &= ~trigger;
+    for (const [id, held] of this.drumHolds) {
+      if (held === trigger) this.drumHolds.delete(id);
+    }
+    if (this.registers[0x0e] & trigger) this.write(0x0e, this.registers[0x0e] & ~trigger);
+    const address = 0x20 + drum.channel;
+    const shared = registerGateVoices(address, 4, true);
+    if (this.rhythmMode() && (this.mutedVoices & shared) === shared && (this.registers[address] & 16)) {
+      this.gate(drum.channel, false);
+    }
+  }
+
   private note(id: string, note: number, down: boolean, preferred: number, a4?: number) {
     const active = this.owners.findIndex(owner => owner?.id === id);
     if (!down) {
@@ -153,9 +249,12 @@ export class Engine {
 
     const count = this.channelCount();
     const preferredChannel = Math.min(preferred, count - 1);
-    const usable = Array.from({ length: count }, (_, index) => index);
+    const usable = Array.from({ length: count }, (_, index) => index)
+      .filter(index => !(this.disabledVoices[this.chip] & (1 << index)));
+    if (!usable.length) return;
     const available = usable.filter(index => (this.registers[0x20 + index] & 16) === 0);
-    const silent = available.filter(index => (this.core.envelope(index * 2 + 1) & 127) >= 123);
+    const silent = available.filter(index => (this.mutedVoices & (1 << index)) ||
+      (this.core.envelope(index * 2 + 1) & 127) >= 123);
     const free = silent.length ? silent : available;
     const channel = free.includes(preferredChannel) ? preferredChannel : (free[0] ??
       usable.reduce((oldest, candidate) =>
@@ -169,7 +268,7 @@ export class Engine {
 
   private drum(voice: number, down: boolean, id: string) {
     const drum = DRUMS.find(item => item.voice === voice);
-    if (!drum || !this.rhythmMode()) return;
+    if (!drum || !this.rhythmMode() || (this.disabledVoices[this.chip] & (1 << voice))) return;
     const mask = 1 << drum.bit;
     if (down) {
       if (this.drumHolds.has(id)) return;
@@ -192,22 +291,22 @@ export class Engine {
 
   private drumGate(voice: number, value: boolean) {
     const drum = DRUMS.find(item => item.voice === voice);
-    if (!drum || !this.rhythmMode()) return;
+    if (!drum || !this.rhythmMode() || (this.disabledVoices[this.chip] & (1 << voice))) return;
     const mask = 1 << drum.bit;
     this.drumLatches = (this.drumLatches & ~mask) | (value ? mask : 0);
     this.refreshDrumGates();
   }
 
   private editRegister(address: number, byte: number, mask: number) {
-    if (address === 0x0e) {
-      if ((byte ^ this.registers[address]) & 32) {
-        this.drumHolds.clear();
-        this.melodyRegisters = null;
-      }
-      const editedGates = mask & 31;
-      this.drumLatches = (this.drumLatches & ~editedGates) | (byte & editedGates);
+    if (address === 0x0e && ((byte ^ this.registers[address]) & 32)) {
+      this.drumHolds.clear();
+      this.melodyRegisters = null;
     }
     this.write(address, byte);
+    if (address === 0x0e) {
+      const editedGates = mask & 31;
+      this.drumLatches = (this.drumLatches & ~editedGates) | (this.registers[address] & editedGates);
+    }
   }
 
   private bulk(field: BulkField, source: number) {
@@ -262,13 +361,14 @@ export class Engine {
     for (let address = 0; address < 64; address++) {
       if (address !== 0x0e && canonicalAddress(address) === address) this.write(address, state.registers[address]);
     }
-    this.drumLatches = state.registers[0x0e] & 31;
     this.write(0x0e, state.registers[0x0e]);
+    this.drumLatches = this.registers[0x0e] & 31;
   }
 
   command(command: Command) {
     switch (command.kind) {
       case 'gain': this.gain = command.gain; return;
+      case 'voice-disabled': this.setVoiceDisabled(command.chip, command.voice, command.disabled); return;
       case 'scope-window':
         if (command.samples === this.scopeLength) return;
         this.scopeLength = command.samples;
@@ -383,7 +483,7 @@ export class Engine {
       if (this.transport === 'playing' && this.song) {
         const song = this.song;
         while (this.event < song.events.length && song.events[this.event] <= this.position) {
-          this.write(song.events[this.event + 1], song.events[this.event + 2]);
+          this.write(song.events[this.event + 1], song.events[this.event + 2], true);
           this.event += 3;
         }
         if (this.position >= song.total) {
@@ -419,9 +519,11 @@ export class Engine {
   snapshot(): Snapshot {
     if (this.transport === 'manual') this.remember();
     for (let slot = 0; slot < this.envelopes.length; slot++) this.envelopes[slot] = this.core.envelope(slot);
+    const changedBits = this.changedBits.slice();
+    this.changedBits.fill(0);
     return {
       chip: this.chip, clock: this.clock, registers: this.registers.slice(),
-      revisions: this.revisions.slice(), drums: this.drums.slice(), envelopes: this.envelopes.slice(),
+      revisions: this.revisions.slice(), changedBits, drums: this.drums.slice(), envelopes: this.envelopes.slice(),
       scope: this.scope.slice(), scopeLength: this.scopeLength, scopeCursor: this.scopeCursor,
       scopeFrames: this.scopeFrames, scopeEpoch: this.scopeEpoch,
       position: this.position, transport: this.transport, drumLatches: this.drumLatches,

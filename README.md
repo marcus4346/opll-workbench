@@ -13,10 +13,17 @@ npm.cmd ci
 npm.cmd run dev
 ```
 
+## Deploy the static site
+
+Run `npm run build` and serve the entire `dist/` directory over HTTPS. The server only serves files. The browser runs the WebAssembly emulator, reads local VGM files, and plays through its audio output device. Node.js is needed for building and local preview.
+
+For a local build check, run `npm run preview` and open `http://127.0.0.1:4173/`. Browsers allow AudioWorklet on loopback HTTP and require HTTPS when accessed on a remote hostname or LAN IP. Opening `dist/index.html` as a `file://` URL can block the application modules.
+
 ## Play and inspect
 
 - Select **Enable Audio** or play a note on the keyboard. V plays C4. Left Shift plays F3 and right Shift plays C5. In YM2413 rhythm mode, Space triggers the bass drum and the arrow keys trigger the other four drums.
 - The Register Map shows the last byte written to each address. Toggle a bit directly or select an address and write a hex byte. Import or export register snapshots as JSON. During playback, an export captures the current VGM state.
+- Each oscilloscope has a channel enable switch. Disabling a voice cuts it immediately and blocks key-on from both manual controls and VGM. Re-enabling waits for a new trigger. The browser saves the switches separately for YM2413 and VRC7. YM2413 voices 1–6 share their switches across melody and rhythm modes.
 - Select a voice to inspect its patch. ROM patches are read-only. Choose **Always show custom patch** in Settings to edit the shared patch while any voice is selected. The key hints next to editable controls show their shortcuts.
 - Use **All** next to Instrument, VOL, or SUS to apply that setting across the active chip. In YM2413 rhythm mode, applying VOL also changes the five drum levels.
 

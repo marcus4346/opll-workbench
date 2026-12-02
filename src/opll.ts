@@ -1,4 +1,5 @@
 export type Chip = 'YM2413' | 'VRC7';
+export type DisabledVoices = Readonly<Record<Chip, number>>;
 export const AUDIO_RATE = 44100;
 export const DEFAULT_A4 = 440;
 export const UI_REFRESH_LIMIT = 60;
@@ -7,6 +8,7 @@ export const CLOCK_MIN = 100000;
 export const CLOCK_MAX = 10000000;
 export const MELODY = 9;
 export const VOICES = 14;
+export const VOICE_MASKS: DisabledVoices = { YM2413: (1 << VOICES) - 1, VRC7: (1 << 6) - 1 };
 export const DEFAULT_PATCH = [0x21, 0x21, 0x1c, 0x07, 0xc2, 0x91, 0x25, 0x07];
 export const DRUMS = [
   { code: 'BD', bit: 4, voice: 9, channel: 6, address: 0x36, shift: 0, keyboard: 'Space', label: '', slot: null },
@@ -15,6 +17,19 @@ export const DRUMS = [
   { code: 'TOM', bit: 2, voice: 12, channel: 8, address: 0x38, shift: 4, keyboard: 'ArrowDown', label: '↓', slot: 0 },
   { code: 'CYM', bit: 1, voice: 13, channel: 8, address: 0x38, shift: 0, keyboard: 'ArrowUp', label: '↑', slot: 1 },
 ] as const;
+const DRUM_VOICE_MASKS = [0, 0, 0, 0, 0];
+const RHYTHM_VOICE_MASKS = [0, 0, 0];
+for (const { bit, channel, voice } of DRUMS) {
+  DRUM_VOICE_MASKS[bit] = 1 << voice;
+  RHYTHM_VOICE_MASKS[channel - 6] |= 1 << voice;
+}
+
+export function registerGateVoices(address: number, bit: number, rhythm: boolean) {
+  if (address === 0x0e) return DRUM_VOICE_MASKS[bit] ?? 0;
+  const channel = address - 0x20;
+  if (bit !== 4 || channel < 0 || channel >= MELODY) return 0;
+  return rhythm && channel >= 6 ? RHYTHM_VOICE_MASKS[channel - 6] : 1 << channel;
+}
 export const PALETTE = [
   '#7ae4ba', '#6ebcfc', '#ecbc6f', '#c69cf4', '#f18fa1', '#8cd2d9', '#acda79',
   '#ed9a68', '#a4a9fc', '#edab71', '#7bd4dc', '#ef8d96', '#d5afef', '#e9d478',

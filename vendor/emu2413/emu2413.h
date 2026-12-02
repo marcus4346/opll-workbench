@@ -68,6 +68,7 @@ typedef struct __OPLL_SLOT {
 #define OPLL_MASK_SD (1 << (12))
 #define OPLL_MASK_BD (1 << (13))
 #define OPLL_MASK_RHYTHM (OPLL_MASK_HH | OPLL_MASK_CYM | OPLL_MASK_TOM | OPLL_MASK_SD | OPLL_MASK_BD)
+#define OPLL_RESAMPLE_TAPS 16
 
 /* rate conveter */
 typedef struct __OPLL_RateConv {
@@ -125,10 +126,12 @@ typedef struct __OPLL {
   int32_t pan_fine[16][2]; /* 4.12 fixed point */
 
   uint32_t mask;
+  uint32_t output_mute;
 
   /* channel output */
   /* 0..8:tone 9:bd 10:hh 11:sd 12:tom 13:cym */
   int16_t ch_out[14];
+  int16_t voice_history[OPLL_RESAMPLE_TAPS][14];
 
   int16_t mix_out[2];
 
@@ -228,6 +231,9 @@ void OPLL_getDefaultPatch(int32_t type, int32_t num, OPLL_PATCH *);
  *  - bit 13: mask for Bass Drum (OPLL_MASK_BD)
  */
 uint32_t OPLL_setMask(OPLL *, uint32_t mask);
+
+/* Workbench mute mask uses the ch_out order for mono output and individual gates. */
+void OPLL_setOutputMute(OPLL *, uint32_t mask);
 
 /**
  * Toggler channel mask flag

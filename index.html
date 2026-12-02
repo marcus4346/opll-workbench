@@ -9,6 +9,14 @@
     <link rel="icon" type="image/svg+xml" href="%BASE_URL%favicon.svg" />
   </head>
   <body>
+    <div id="local-file-message" hidden>
+      <h1>OPLL Workbench</h1>
+      <p>The browser blocks application modules when opened from a local file. Run <code>npm run preview</code> in the project folder and open <a href="http://127.0.0.1:4173/">http://127.0.0.1:4173/</a>.</p>
+      <p lang="zh-CN">浏览器会阻止直接从本地文件加载应用模块。在项目目录运行 <code>npm run preview</code>，再打开 <a href="http://127.0.0.1:4173/">http://127.0.0.1:4173/</a>。</p>
+    </div>
+    <script>
+      if (location.protocol === 'file:') document.getElementById('local-file-message').hidden = false;
+    </script>
     <div id="workbench"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

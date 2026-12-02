@@ -8,7 +8,7 @@ if (!sdk) {
   console.error('Usage: node scripts/build-wasm.mjs <WASI SDK folder>');
   process.exit(1);
 }
-const exports = ['new', 'delete', 'write', 'buffer', 'render', 'envelope'];
+const exports = ['new', 'delete', 'write', 'mute', 'buffer', 'render', 'envelope'];
 const compiler = join(sdk, 'bin', process.platform === 'win32' ? 'clang.exe' : 'clang');
 const result = spawnSync(compiler, [
   '--target=wasm32-wasi', '-O3', '-DNDEBUG', '-mexec-model=reactor',

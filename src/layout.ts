@@ -51,9 +51,10 @@ const operator = (index: number, title: 'carrier' | 'modulator') =>
   '<div class="op-switches">' + OP_FIELDS.slice(7).map(field => fieldMarkup(field, index)).join('') + '</div></section>';
 
 const scopeMarkup = Array.from({ length: VOICES }, (_, voice) =>
-  '<button type="button" class="scope-tile" aria-pressed="false" data-voice="' + voice + '" style="--voice:' + PALETTE[voice] + '">' +
+  '<div class="scope-card" style="--voice:' + PALETTE[voice] + '"><button type="button" class="scope-tile" aria-pressed="false" data-voice="' + voice + '">' +
   '<span class="scope-label">' + (voice < 9 ? '<span>CH ' + String(voice + 1).padStart(2, '0') + '</span>' : text('drum' + DRUMS[voice - 9].code as MessageKey)) +
-  '<span class="scope-instrument"></span><span class="scope-value"></span></span><canvas aria-hidden="true"></canvas></button>').join('');
+  '<span class="scope-instrument"></span><span class="scope-value"></span></span><canvas aria-hidden="true"></canvas></button>' +
+  '<button type="button" class="switch scope-enable" role="switch" aria-checked="true"><span></span></button></div>').join('');
 
 const registerMarkup = ([
   ['patchRegisters', 0x00], ['pitchLowRegisters', 0x10], ['pitchRegisters', 0x20], ['instrumentRegisters', 0x30],
@@ -64,7 +65,8 @@ const registerMarkup = ([
     const address = initial + index;
     return '<div class="reg-row" data-register="' + address + '"><button type="button" class="reg-address" data-select-register="' +
       address + '">' + hex(address) + '</button>' +
-      Array.from({ length: 8 }, (_, bit) => '<button type="button" class="bit" data-bit="' + (7 - bit) + '">0</button>').join('') +
+      Array.from({ length: 8 }, (_, bit) => '<button type="button" class="bit" data-bit="' + (7 - bit) +
+        '"><span class="bit-value">0</span><span class="bit-flash" aria-hidden="true"></span></button>').join('') +
       '<span class="reg-value">00</span></div>';
   }).join('') + '</section>').join('');
 
@@ -119,6 +121,7 @@ export const layout = `
       </div>
     </details>
   </section>
+  <div class="workspace-layout">
   <div class="workspace">
     <section class="panel synth" tabindex="0" data-i18n-label="synth" id="synth">
       <div class="panel-heading"><div><h2 data-i18n="synth"></h2><p id="selected-summary"></p></div><button type="button" id="reset" class="quiet" data-i18n="resetChip"></button></div>
@@ -150,8 +153,8 @@ export const layout = `
         <p id="song-status" role="status"></p>
       </section>
     </div>
+    ${performanceMarkup}
   </div>
-  ${performanceMarkup}
   <section class="panel registers" id="registers" data-i18n-label="registers">
     <div class="panel-heading"><div><h2 data-i18n="registers"></h2><p data-i18n="registerCaption"></p></div>
       <div class="register-actions">
@@ -166,6 +169,7 @@ export const layout = `
     <p id="register-file-status" role="status" hidden></p>
     <div class="register-grid">${registerMarkup}</div>
   </section>
+  </div>
   <p class="notification" id="notice" role="status" hidden></p>
 </main>
 `;

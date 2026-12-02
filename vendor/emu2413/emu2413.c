@@ -246,7 +246,7 @@ static INLINE int max(int i, int j) { return (i > j) ? i : j; }
  * LW=16 or greater is recommended when upsampling.
  * LW=8 is practically okay for downsampling.
  */
-#define LW 16
+#define LW OPLL_RESAMPLE_TAPS
 
 /* number of phases between two input samples. must be a power of 2. */
 #define SINC_RESO_BITS 8
@@ -591,7 +591,7 @@ static INLINE void update_key_status(OPLL *opll) {
   int ch;
 
   for (ch = 0; ch < 9; ch++)
-    if (opll->reg[0x20 + ch] & 0x10)
+    if ((opll->reg[0x20 + ch] & 0x10) && ((rhythm_mode && ch >= 6) || !BIT(opll->output_mute, ch)))
       new_slot_key_status |= 3 << (ch * 2);
 
   if (rhythm_mode) {
@@ -609,6 +609,17 @@ static INLINE void update_key_status(OPLL *opll) {
 
     if (r14 & 0x02)
       new_slot_key_status |= 1 << SLOT_CYM;
+
+    if (BIT(opll->output_mute, 9))
+      new_slot_key_status &= ~(3 << SLOT_BD1);
+    if (BIT(opll->output_mute, 10))
+      new_slot_key_status &= ~(1 << SLOT_HH);
+    if (BIT(opll->output_mute, 11))
+      new_slot_key_status &= ~(1 << SLOT_SD);
+    if (BIT(opll->output_mute, 12))
+      new_slot_key_status &= ~(1 << SLOT_TOM);
+    if (BIT(opll->output_mute, 13))
+      new_slot_key_status &= ~(1 << SLOT_CYM);
   }
 
   updated_status = opll->slot_key_status ^ new_slot_key_status;
@@ -626,6 +637,31 @@ static INLINE void update_key_status(OPLL *opll) {
   }
 
   opll->slot_key_status = new_slot_key_status;
+}
+
+void OPLL_setOutputMute(OPLL *opll, uint32_t mask) {
+  uint32_t newly_muted = mask & ~opll->output_mute;
+  opll->output_mute = mask;
+  if (newly_muted && opll->conv) {
+    /* Remove only the muted voices from samples already buffered for resampling. */
+    for (int tap = 0; tap < LW; tap++) {
+      int16_t mix = 0;
+      for (int voice = 0; voice < 14; voice++) {
+        if (BIT(newly_muted, voice))
+          opll->voice_history[tap][voice] = 0;
+        mix += opll->voice_history[tap][voice];
+      }
+      opll->conv->buf[0][tap] = opll->conv->buf[0][tap + LW] = mix;
+    }
+  } else if (newly_muted) {
+    int16_t mix = 0;
+    for (int voice = 0; voice < 14; voice++) {
+      if (!BIT(mask, voice))
+        mix += opll->ch_out[voice];
+    }
+    opll->mix_out[0] = mix;
+  }
+  update_key_status(opll);
 }
 
 static INLINE void set_patch(OPLL *opll, int32_t ch, int32_t num) {
@@ -1049,9 +1085,13 @@ static void update_output(OPLL *opll) {
 
 INLINE static void mix_output(OPLL *opll) {
   int16_t out = 0;
+  int16_t *history = opll->conv ? opll->voice_history[opll->conv->pos[0]] : NULL;
   int i;
   for (i = 0; i < 14; i++) {
-    out += opll->ch_out[i];
+    int16_t voice = BIT(opll->output_mute, i) ? 0 : opll->ch_out[i];
+    out += voice;
+    if (history)
+      history[i] = voice;
   }
   if (opll->conv) {
     OPLL_RateConv_putData(opll->conv, 0, out);
@@ -1162,6 +1202,8 @@ void OPLL_reset(OPLL *opll) {
   opll->noise = 0x1;
   opll->short_noise = 0;
   opll->mask = 0;
+  opll->output_mute = 0;
+  memset(opll->voice_history, 0, sizeof(opll->voice_history));
 
   opll->test_flag = 0;
   opll->lfo_am = 0;

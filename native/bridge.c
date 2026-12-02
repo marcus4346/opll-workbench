@@ -27,6 +27,8 @@ void workbench_write(OPLL *opll, uint32_t address, uint32_t value) {
     }
 }
 
+void workbench_mute(OPLL *opll, uint32_t mask) { OPLL_setOutputMute(opll, mask); }
+
 float *workbench_buffer(void) { return buffer; }
 
 void workbench_render(OPLL *opll, uint32_t frames) {
@@ -34,7 +36,7 @@ void workbench_render(OPLL *opll, uint32_t frames) {
         float *out = buffer + i * (OUTPUTS + 1);
         out[0] = OPLL_calc(opll) / 32768.0f;
         for (uint32_t voice = 0; voice < OUTPUTS; ++voice) {
-            out[voice + 1] = opll->ch_out[voice] / 4096.0f;
+            out[voice + 1] = (opll->output_mute & (1u << voice)) ? 0.0f : opll->ch_out[voice] / 4096.0f;
         }
     }
 }

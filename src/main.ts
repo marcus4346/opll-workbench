@@ -4,7 +4,7 @@ import { layout } from './layout.ts';
 import {
   AUDIO_RATE, CLOCK_MAX, CLOCK_MIN, DRUMS, KEY_NOTES, PALETTE, UI_REFRESH_LIMIT, VOICES,
   canonicalAddress, frequency, hex, keyboardCode, nearestNote, noteFrequency, noteName, noteRegisters,
-  readBlock, readFnum, registerAllowed, type Chip,
+  readBlock, readFnum, registerAllowed, registerGateVoices, type Chip,
 } from './opll.ts';
 import {
   CHANNEL_SHORTCUTS, FIELDS, OP_FIELDS, OP_SHORTCUTS, OP_SWITCHES, OP_SWITCH_LABELS,
@@ -55,7 +55,7 @@ function initialSnapshot(session: SessionState): Snapshot {
   const { chip, clock, registers } = session.banks[session.activeChip];
   const scopeLength = scopeSamples(preferences.scopeMs);
   return {
-    chip, clock, registers, revisions: new Uint32Array(64), drums: new Uint32Array(5),
+    chip, clock, registers, revisions: new Uint32Array(64), changedBits: new Uint8Array(64), drums: new Uint32Array(5),
     envelopes: new Uint16Array(18).fill(127),
     scope: new Float32Array(VOICES * scopeLength * 2), scopeLength,
     scopeCursor: 0, scopeFrames: 0, scopeEpoch: 0, position: 0, transport: 'manual',
@@ -87,7 +87,7 @@ let modulePromise: Promise<WebAssembly.Module> | undefined;
 
 function getModule() {
   modulePromise ??= (async () => {
-    const response = await fetch(import.meta.env.BASE_URL + 'emu2413.wasm');
+    const response = await fetch(import.meta.env.BASE_URL + 'emu2413.wasm', { cache: 'no-cache' });
     if (!response.ok) throw new WorkbenchError('wasmFetch', { status: response.status });
     return WebAssembly.compile(await response.arrayBuffer());
   })().catch(error => {
@@ -116,18 +116,22 @@ function startAudio() {
   }
   if (starting) return starting;
 
-  audio = new AudioContext({ sampleRate: AUDIO_RATE, latencyHint: 'interactive' });
-  const context = audio;
-  const resumed = context.resume();
   setAudioStatus('audioStarting');
   audioStart.disabled = true;
   starting = (async () => {
-    const [module] = await Promise.all([getModule(), context.audioWorklet.addModule(workletUrl), resumed]);
+    if (!window.isSecureContext) throw new WorkbenchError('audioSecureContext');
+    if (typeof AudioContext !== 'function' || typeof AudioWorkletNode !== 'function') {
+      throw new WorkbenchError('audioWorkletUnavailable');
+    }
+    const context = audio = new AudioContext({ sampleRate: AUDIO_RATE, latencyHint: 'interactive' });
+    const worklet = context.audioWorklet;
+    if (typeof worklet?.addModule !== 'function') throw new WorkbenchError('audioWorkletUnavailable');
+    const [module] = await Promise.all([getModule(), worklet.addModule(workletUrl), context.resume()]);
     const processor = new AudioWorkletNode(context, 'opll-workbench', {
       numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1],
       processorOptions: {
         module, session: state.session, imported: stagedImport,
-        gain: preferences.gain / 100, scopeLength: scopeSamples(preferences.scopeMs),
+        gain: preferences.gain / 100, scopeLength: scopeSamples(preferences.scopeMs), disabledVoices: preferences.disabledVoices,
       },
     });
     stagedImport = null;
@@ -136,6 +140,7 @@ function startAudio() {
       processor.disconnect();
       node = undefined;
       void context.close();
+      audio = undefined;
       starting = undefined;
       audioStart.disabled = false;
       audioStart.hidden = false;
@@ -152,7 +157,8 @@ function startAudio() {
     return processor;
   })().catch(error => {
     starting = undefined;
-    void context.close();
+    void audio?.close();
+    audio = undefined;
     audioStart.disabled = false;
     setAudioStatus('audioFailed');
     say(() => t('errorDetail', { reason: errorText(error) }));
@@ -181,6 +187,8 @@ let keyboardSignature = '';
 const channelSelect = get('#channel-select');
 const drumButtons = all<HTMLButtonElement>('[data-drum]');
 const scopeTiles = all<HTMLButtonElement>('.scope-tile');
+const scopeCards = all<HTMLElement>('.scope-card');
+const scopeSwitches = all<HTMLButtonElement>('.scope-enable');
 const scopeCanvases = scopeTiles.map(tile => tile.querySelector('canvas')!);
 const envelopeGateInput = get<HTMLInputElement>('#envelope-gate');
 const envelopeAxisInput = get<HTMLInputElement>('#envelope-axis');
@@ -196,6 +204,7 @@ const rawValue = get<HTMLInputElement>('#raw-value');
 const rawForm = get<HTMLFormElement>('#raw-editor');
 const drumGlow = new Float64Array(5);
 const rowGlow = new Float64Array(64);
+const pendingBitChanges = new Uint8Array(64);
 const keyboard = get('#keyboard');
 const piano = new Map<number, HTMLButtonElement>();
 const keyboardNames: Record<string, string> = {
@@ -203,6 +212,7 @@ const keyboardNames: Record<string, string> = {
 };
 
 function isRhythm() { return state.chip === 'YM2413' && Boolean(state.registers[0x0e] & 32); }
+function voiceDisabled(voice: number) { return Boolean(preferences.disabledVoices[state.chip] & (1 << voice)); }
 function activeVoices() {
   if (isRhythm()) return [0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13];
   return state.chip === 'VRC7' ? [0, 1, 2, 3, 4, 5] : [0, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -340,6 +350,7 @@ function updateField(key: string, op: number | undefined, value: number, delta =
   if (state.transport !== 'manual' || !fieldVisible(key) || (patchField(key, op) && displayedRom())) return;
   if (key === 'FNUM') send({ kind: 'fnum', channel: channel(), ...(delta ? { amount: value } : { value }) });
   else if (key === 'KEY') {
+    if (voiceDisabled(selected)) return;
     const drum = drumForSelection();
     send(drum ? { kind: 'drum-gate', voice: drum.voice, value: Boolean(value) }
       : { kind: 'gate', channel: channel(), value: Boolean(value) });
@@ -358,7 +369,8 @@ function refreshControls() {
     const address = addressFor(field.key, op);
     const visible = fieldVisible(field.key);
     const builtIn = romBytes && patchField(field.key, op);
-    const locked = state.transport !== 'manual' || Boolean(builtIn);
+    const keyDisabled = field.key === 'KEY' && voiceDisabled(selected);
+    const locked = state.transport !== 'manual' || Boolean(builtIn) || keyDisabled;
     const drumGate = field.key === 'KEY' && drumForSelection();
     const data = !address ? 0 : drumGate && !locked ? state.drumLatches :
       builtIn ? romBytes[rom * 8 + address.address] : state.registers[address.address];
@@ -397,7 +409,7 @@ function refreshControls() {
     buttons.forEach(button => {
       if (button.disabled !== locked) button.disabled = locked;
       const attr = field.style === 'switch' ? 'aria-checked' : 'aria-pressed';
-      const on = field.style === 'switch' ? Boolean(value) : Number(button.dataset.value) === value;
+      const on = field.style === 'switch' ? !keyDisabled && Boolean(value) : Number(button.dataset.value) === value;
       if (button.getAttribute(attr) !== String(on)) button.setAttribute(attr, String(on));
     });
   }
@@ -422,6 +434,14 @@ channelSelect.addEventListener('click', event => {
 });
 tabs.forEach(tab => tab.addEventListener('click', () => selectOperator(Number(tab.dataset.selectOp))));
 scopeTiles.forEach((tile, voice) => tile.addEventListener('click', () => selectVoice(voice)));
+scopeSwitches.forEach((toggle, voice) => toggle.addEventListener('click', () => {
+  const { chip } = state;
+  const disabled = !voiceDisabled(voice);
+  preferences.disabledVoices = { ...preferences.disabledVoices, [chip]: preferences.disabledVoices[chip] ^ (1 << voice) };
+  persistPreferences();
+  node?.port.postMessage({ kind: 'voice-disabled', chip, voice, disabled } satisfies Command);
+  requestRender();
+}));
 
 function renderMode() {
   const voices = activeVoices();
@@ -438,7 +458,7 @@ function renderMode() {
       button.style.setProperty('--voice', PALETTE[voice]);
       return button;
     }));
-    scopeTiles.forEach((tile, voice) => { tile.hidden = !voices.includes(voice); });
+    scopeCards.forEach((card, voice) => { card.hidden = !voices.includes(voice); });
     get('#scope-summary').textContent = isRhythm() ? t('rhythmCount') : t('melodyCount', { count: voices.length });
   }
   for (const button of all<HTMLButtonElement>('[data-channel]')) button.setAttribute('aria-pressed', String(Number(button.dataset.channel) === selected));
@@ -481,7 +501,9 @@ function renderMode() {
   clock.disabled = locked;
   get<HTMLButtonElement>('#reset').disabled = locked;
   get('#native-rate').textContent = (state.clock / 72000).toFixed(3) + ' kHz';
-  drumButtons.forEach(button => { button.disabled = !isRhythm() || locked; });
+  drumButtons.forEach((button, index) => {
+    button.disabled = !isRhythm() || locked || voiceDisabled(DRUMS[index].voice);
+  });
 }
 
 const activePitches = new Map<number, number[]>();
@@ -528,7 +550,7 @@ function renderPerformance(timestamp: number) {
   const pitches = new Map<number, number[]>();
   for (const voice of activeVoices()) {
     const key = state.registers[0x20 + voice];
-    if (voice >= 9 || !(key & 16)) continue;
+    if (voice >= 9 || voiceDisabled(voice) || !(key & 16)) continue;
     const note = nearestNote(frequency(readFnum(state.registers, voice), readBlock(state.registers, voice), state.clock), preferences.a4);
     if (note === null) continue;
     const voices = pitches.get(note) ?? [];
@@ -556,7 +578,8 @@ function renderPerformance(timestamp: number) {
 
   const flags = state.registers[0x0e];
   drumButtons.forEach((button, index) => {
-    const on = isRhythm() && (Boolean(flags & (1 << DRUMS[index].bit)) || timestamp < drumGlow[index]);
+    const on = isRhythm() && !voiceDisabled(DRUMS[index].voice) &&
+      (Boolean(flags & (1 << DRUMS[index].bit)) || timestamp < drumGlow[index]);
     button.classList.toggle('sounding', on);
     button.setAttribute('aria-pressed', String(on));
   });
@@ -606,7 +629,9 @@ let registerLayout = '';
 
 function renderRegisters(timestamp: number) {
   const locked = state.transport !== 'manual';
-  const layoutKey = state.chip + ':' + isRhythm() + ':' + locked;
+  const rhythm = isRhythm();
+  const disabled = preferences.disabledVoices[state.chip];
+  const layoutKey = state.chip + ':' + rhythm + ':' + locked + ':' + disabled;
   const rebuild = registerLayout !== layoutKey;
   registerLayout = layoutKey;
   for (const entry of registerRows) {
@@ -616,7 +641,8 @@ function renderRegisters(timestamp: number) {
     const value = valid ? state.registers[effective] : 0;
     row.classList.toggle('selected-register', address === selectedRegister);
     row.classList.toggle('changed', valid && timestamp < rowGlow[effective]);
-    if (!rebuild && value === entry.oldValue) continue;
+    const changed = valid ? pendingBitChanges[effective] : 0;
+    if (!rebuild && !changed && value === entry.oldValue) continue;
     entry.oldValue = value;
     const alias = valid && address !== effective;
     row.classList.toggle('reserved', !valid);
@@ -627,8 +653,17 @@ function renderRegisters(timestamp: number) {
     if (entry.value.textContent !== hexValue) entry.value.textContent = hexValue;
     for (const button of bits) {
       const bit = Number(button.dataset.bit);
+      if (changed & (1 << bit)) {
+        const flash = button.lastElementChild!;
+        flash.getAnimations().forEach(animation => animation.cancel());
+        flash.animate([{ opacity: 1 }, { opacity: 1, offset: 0.25 }, { opacity: 0 }], { duration: 160 });
+      }
       const next = valid ? String((value >> bit) & 1) : '·';
-      if (button.textContent !== next) button.textContent = next;
+      const digit = button.firstElementChild as HTMLSpanElement;
+      if (digit.dataset.value !== next) {
+        digit.dataset.value = next;
+        digit.textContent = next;
+      }
       if (!rebuild) {
         if (button.dataset.group) button.setAttribute('aria-pressed', String(next === '1'));
         continue;
@@ -639,7 +674,8 @@ function renderRegisters(timestamp: number) {
       const link = !group || family === 'FNUM' ? group : group + '-' + effective + (group === 'WAVE' ? '-' + bit : '');
       button.dataset.group = link;
       button.dataset.color = groupStyle[family] ?? '';
-      button.disabled = !group || locked;
+      const gateVoices = registerGateVoices(effective, bit, rhythm);
+      button.disabled = !group || locked || Boolean(gateVoices && (disabled & gateVoices) === gateVoices);
       if (group) button.setAttribute('aria-pressed', String(next === '1'));
       else button.removeAttribute('aria-pressed');
       const title = addrTitle + ' · bit ' + bit + ' · ' + shortName +
@@ -650,6 +686,7 @@ function renderRegisters(timestamp: number) {
       }
     }
   }
+  pendingBitChanges.fill(0);
   const address = canonicalAddress(selectedRegister);
   const valid = registerAllowed(address, state.chip);
   get('#raw-address').textContent = '0x' + hex(selectedRegister);
@@ -848,8 +885,16 @@ function renderGraphs(force = false) {
   for (const voice of activeVoices()) {
     const canvas = scopeCanvases[voice];
     drawScope(canvas, state, voice);
-    const gate = voice < 9 ? Boolean(state.registers[0x20 + voice] & 16) : Boolean(state.registers[0x0e] & (1 << DRUMS[voice - 9].bit));
+    const disabled = voiceDisabled(voice);
+    const gate = !disabled && (voice < 9 ? Boolean(state.registers[0x20 + voice] & 16) :
+      Boolean(state.registers[0x0e] & (1 << DRUMS[voice - 9].bit)));
     const tile = scopeTiles[voice];
+    const toggle = scopeSwitches[voice];
+    const label = t('voiceEnabled', { name: voiceName(voice) });
+    if (toggle.getAttribute('aria-label') !== label) toggle.setAttribute('aria-label', label);
+    toggle.title = t(disabled ? 'enableVoice' : 'disableVoice');
+    toggle.setAttribute('aria-checked', String(!disabled));
+    scopeCards[voice].classList.toggle('is-disabled', disabled);
     tile.classList.toggle('has-gate', gate);
     tile.setAttribute('aria-pressed', String(selected === voice));
     const tag = tile.querySelector<HTMLElement>('.scope-value')!;
@@ -1071,7 +1116,7 @@ function pressNote(id: string, note: number) {
   send({ kind: 'note', id, note, down: true, preferred, a4: preferences.a4 });
 }
 function pressDrum(id: string, voice: number) {
-  if (held.has(id) || !isRhythm() || state.transport !== 'manual') return;
+  if (held.has(id) || !isRhythm() || state.transport !== 'manual' || voiceDisabled(voice)) return;
   held.set(id, { kind: 'drum', voice, down: false, id });
   send({ kind: 'drum', voice, down: true, id });
 }
@@ -1196,6 +1241,8 @@ function receive(snapshot: Snapshot) {
   const now = performance.now();
   snapshot.drums.forEach((count, index) => { if (count !== state.drums[index]) drumGlow[index] = now + 110; });
   snapshot.revisions.forEach((count, address) => { if (count !== state.revisions[address]) rowGlow[address] = now + 160; });
+  if (snapshot.chip !== state.chip) pendingBitChanges.fill(0);
+  snapshot.changedBits.forEach((mask, address) => { pendingBitChanges[address] |= mask; });
   const shouldSave = snapshot.settingsRevision !== state.settingsRevision;
   const chipChanged = snapshot.session.activeChip !== state.session.activeChip;
   state = snapshot;

@@ -1,5 +1,5 @@
 import { Engine, type Command } from './engine.ts';
-import { UI_REFRESH_LIMIT } from './opll.ts';
+import { UI_REFRESH_LIMIT, type DisabledVoices } from './opll.ts';
 import { Core } from './wasm.ts';
 import type { RegisterState, SessionState } from './register-state.ts';
 
@@ -12,7 +12,7 @@ declare function registerProcessor(name: string, processor: typeof AudioWorkletP
 type WorkletOptions = {
   processorOptions: {
     module: WebAssembly.Module; session: SessionState; imported: RegisterState | null;
-    gain: number; scopeLength: number;
+    gain: number; scopeLength: number; disabledVoices: DisabledVoices;
   };
 };
 
@@ -22,8 +22,8 @@ class SynthesisProcessor extends AudioWorkletProcessor {
 
   constructor(options: WorkletOptions) {
     super();
-    const { module, session, imported, gain, scopeLength } = options.processorOptions;
-    this.engine = new Engine(new Core(module), session);
+    const { module, session, imported, gain, scopeLength, disabledVoices } = options.processorOptions;
+    this.engine = new Engine(new Core(module), session, disabledVoices);
     this.engine.command({ kind: 'gain', gain });
     this.engine.command({ kind: 'scope-window', samples: scopeLength });
     if (imported) this.engine.command({ kind: 'import', state: imported });
@@ -34,7 +34,7 @@ class SynthesisProcessor extends AudioWorkletProcessor {
   private sendSnapshot() {
     const snapshot = this.engine.snapshot();
     this.port.postMessage(snapshot, [
-      snapshot.registers.buffer, snapshot.revisions.buffer, snapshot.drums.buffer,
+      snapshot.registers.buffer, snapshot.revisions.buffer, snapshot.changedBits.buffer, snapshot.drums.buffer,
       snapshot.scope.buffer, snapshot.envelopes.buffer,
     ]);
   }
