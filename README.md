@@ -22,9 +22,9 @@ For a local build check, run `npm run preview` and open `http://127.0.0.1:4173/`
 
 ## Play and inspect
 
-- Select **Enable Audio** or play a note on the keyboard. V plays C4. Left Shift plays F3 and right Shift plays C5. In YM2413 rhythm mode, Space triggers the bass drum and the arrow keys trigger the other four drums.
+- Select **Enable Audio** or play a note on the keyboard. V plays C4 by default, with Left Shift on F3 and Right Shift on C5. Use **−1** and **+1** for scale steps or **−8** and **+8** for octaves. The browser saves the V pitch setting, which ranges from C0 to C8. In YM2413 rhythm mode, Space triggers the bass drum and the arrow keys trigger the other four drums.
 - The Register Map shows the last byte written to each address. Toggle a bit directly or select an address and write a hex byte. Import or export register snapshots as JSON. During playback, an export captures the current VGM state.
-- Each oscilloscope has a channel enable switch. Disabling a voice sends key-off, lets the chip play its release tail, and blocks new triggers from both manual controls and VGM. Re-enabling waits for a new trigger. The browser saves the switches separately for YM2413 and VRC7. YM2413 voices 1–6 share their switches across melody and rhythm modes.
+- Each oscilloscope has a channel enable switch. Disabling a voice clears its individual gate and blocks new individual triggers from manual controls and VGM. A cleared gate lets the chip play its release tail. In rhythm mode, a shared KEY at `0x27` or `0x28` can sound both drums when either is enabled. The browser saves the switches separately for YM2413 and VRC7. YM2413 voices 1–6 share their switches across melody and rhythm modes.
 - Select a voice to inspect its patch. ROM patches are read-only. Choose **Always show custom patch** in Settings to edit the shared patch while any voice is selected. The key hints next to editable controls show their shortcuts.
 - Use **All** next to Instrument, VOL, or SUS to apply that setting across the active chip. In YM2413 rhythm mode, applying VOL also changes the five drum levels.
 
@@ -34,7 +34,7 @@ Master Volume ranges from 0% to 200% and defaults to 100%. At 200%, the mixed si
 
 The operator graphs fit the preview hold and any audible release tail on a shared axis. The dashed line marks preview key-off. The preview hold is saved. An axis maximum entered by hand applies until the preview changes or the page reloads.
 
-The player uses the first YM2413 or VRC7 in a VGM or VGZ file and follows its recorded writes and chip clock at 44,100 samples per second. A4 tuning sets the pitch of new manual notes and the note labels shown during playback. Stopping playback restores the manual register bank.
+The player uses the first YM2413 or VRC7 in a VGM or VGZ file and follows its recorded writes and chip clock at 44,100 samples per second. A4 tuning sets the pitch of new manual notes and the note labels shown during playback. Stopping playback keeps the last chip and mode, then restores that chip’s manual settings with note and drum gates off.
 
 ## Build and test
 

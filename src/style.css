@@ -43,7 +43,7 @@ button, .file-label {
 button:hover, .file-label:hover { background: #2a383a; border-color: #496360; }
 button:disabled, input:disabled, select:disabled { cursor: default; opacity: .57; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
-.panel.hide-focus-ring:focus-visible { outline: none; }
+.panel:focus-visible { outline: none; }
 .primary { background: #98ecc3; border-color: #98ecc3; color: #0c221a; font-weight: 750; }
 .primary:hover { background: #b5ffda; border-color: #b5ffda; }
 .quiet { background: #1b2729; color: #c7d7d7; white-space: nowrap; }
@@ -246,6 +246,10 @@ input[type="range"]::-webkit-slider-thumb {
 .operators { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
 .operators.single-operator { grid-template-columns: minmax(0, 1fr); }
 .playing-keys { white-space: pre-wrap; }
+.performance .panel-heading { flex-wrap: wrap; gap: 8px 12px; }
+.keyboard-transpose { display: flex; align-items: center; gap: 5px; }
+.keyboard-transpose button { min-width: 32px; min-height: 28px; padding: 2px 6px; font: .8rem var(--mono); }
+#keyboard-anchor { min-width: 72px; text-align: center; white-space: nowrap; color: var(--mint); font: .83rem var(--mono); }
 .operator { min-width: 0; background: #141f21; border: 1px solid #2e4141; border-radius: 8px; padding: 8px; }
 .op-heading { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-bottom: 7px; }
 .op-heading > span { color: #93a8a9; font: .75rem var(--mono); }
@@ -306,6 +310,8 @@ progress::-webkit-progress-value { background-color: #88d9b5; }
   --key-width: calc(100% / (var(--whites, 1) + var(--trailing-black, 0) * var(--black-key-ratio) / 2));
   --key-height: 96px;
   position: relative; width: 100%; height: var(--key-height);
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
 }
 .keyboard:has(> .black:last-child) { --trailing-black: 1; }
 .piano-key { touch-action: none; position: absolute; top: 0; min-height: 0; padding: 0; border-radius: 0 0 4px 4px; z-index: 0; display: flex; flex-direction: column; align-items: center; justify-content: end; gap: 6px; padding-bottom: 5px; transition: none; }
@@ -443,8 +449,8 @@ progress::-webkit-progress-value { background-color: #88d9b5; }
   .reg-bank { padding: 3px; }
   .field { grid-template-columns: minmax(52px, auto) minmax(0, 1fr) auto; }
   .operators { grid-template-columns: 1fr; }
-  .keyboard { --key-height: 72px; }
-  .piano-key kbd, .piano-key span { visibility: hidden; }
+  .keyboard { --key-height: 54px; }
+  .piano-key kbd, .piano-key span { display: none; }
   .registers .panel-heading { align-items: flex-start; flex-wrap: wrap; }
 }
 @media (max-width: 390px) {

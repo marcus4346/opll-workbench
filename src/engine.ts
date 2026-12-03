@@ -167,19 +167,11 @@ export class Engine {
     const wasRhythm = this.rhythmMode();
     const beforeKeys = wasRhythm ? keyedVoices(this.registers, this.chip) : 0;
     const blocked = this.blockedVoices;
-    let drumControl = source[0x0e] & ~drumTriggerBits(blocked);
-    let transferredGates = 0;
+    const drumControl = source[0x0e] & ~drumTriggerBits(blocked);
     const sharedRegisters = [0x26, 0x27, 0x28];
     const forwarded = sharedRegisters.map(address => {
       const owners = registerGateVoices(address, 4, rhythm);
-      const byte = source[address];
-      if (!(byte & 16) || !(blocked & owners)) return byte;
-      if (rhythm) {
-        const gates = drumTriggerBits(owners & ~blocked);
-        drumControl |= gates;
-        if (this.registers[address] & 16) transferredGates |= gates;
-      }
-      return byte & ~16;
+      return (blocked & owners) === owners ? source[address] & ~16 : source[address];
     });
 
     if (rhythm !== wasRhythm) {
@@ -189,9 +181,6 @@ export class Engine {
         if ((byte & 16) && !(forwarded[index] & 16)) this.writeRegister(address, byte & ~16);
       });
       this.writeRegister(0x0e, drumControl);
-    } else if (transferredGates & ~this.registers[0x0e]) {
-      // Give the allowed drum its own trigger before dropping the shared key.
-      this.writeRegister(0x0e, this.registers[0x0e] | transferredGates);
     }
 
     sharedRegisters.forEach((address, index) => {
@@ -427,13 +416,17 @@ export class Engine {
         if (this.transport === 'playing') this.transport = 'paused';
         else if (this.transport === 'paused') this.transport = 'playing';
         return;
-      case 'song-stop':
+      case 'song-stop': {
         if (this.transport === 'manual') return;
-        this.restore(silence(this.session.banks[this.session.activeChip]));
+        const rhythm = this.rhythmMode();
+        this.restore(silence(this.session.banks[this.chip]));
+        this.mode(rhythm);
         this.song = null;
         this.position = 0;
         this.transport = 'manual';
+        this.settingsRevision++;
         return;
+      }
       case 'import':
         if (this.transport === 'manual') this.remember();
         this.restore(command.state);

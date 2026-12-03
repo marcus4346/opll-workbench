@@ -1,4 +1,4 @@
-import { DRUMS, hex, PALETTE, VOICES } from './opll.ts';
+import { DRUMS, hex, KEYBOARD_OCTAVE, PALETTE, VOICES } from './opll.ts';
 import { FIELDS, OP_FIELDS, isBulkField, type Field } from './fields.ts';
 import type { MessageKey } from './messages.ts';
 import { A4_MIN, A4_MAX, MASTER_VOLUME_MAX, SCOPE_MIN_MS, SCOPE_MAX_MS } from './preferences.ts';
@@ -72,7 +72,16 @@ const registerMarkup = ([
 
 const performanceMarkup = `
 <section class="panel performance" tabindex="0" data-i18n-label="performance" id="performance">
-  <div class="panel-heading"><div><h2 data-i18n="performance"></h2><p class="playing-keys" data-i18n="keys"></p></div></div>
+  <div class="panel-heading">
+    <div><h2 data-i18n="performance"></h2><p class="playing-keys" id="playing-keys"></p></div>
+    <div class="keyboard-transpose" role="group" data-i18n-label="keyboardTranspose">
+      <button type="button" class="quiet" data-keyboard-step="${-KEYBOARD_OCTAVE}" data-i18n-label="keyboardOctaveDown">−8</button>
+      <button type="button" class="quiet" data-keyboard-step="-1" data-i18n-label="keyboardStepDown">−1</button>
+      <output id="keyboard-anchor" aria-live="polite"></output>
+      <button type="button" class="quiet" data-keyboard-step="1" data-i18n-label="keyboardStepUp">+1</button>
+      <button type="button" class="quiet" data-keyboard-step="${KEYBOARD_OCTAVE}" data-i18n-label="keyboardOctaveUp">+8</button>
+    </div>
+  </div>
   <div class="keyboard-frame"><div class="keyboard" id="keyboard"></div></div>
   <div class="drum-row" id="drums">${DRUMS.map(drum => '<button type="button" class="drum" data-drum="' + drum.voice +
     '" style="--voice:' + PALETTE[drum.voice] + '"><span class="drum-light"></span>' + text('drum' + drum.code as MessageKey) +

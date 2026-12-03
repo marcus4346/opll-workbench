@@ -7,7 +7,10 @@ import { Core } from '../src/wasm.ts';
 import { defaultRegisterState, exportRegisters, importRegisters, restoreSession, saveSession } from '../src/register-state.ts';
 import { DEFAULT_PREFERENCES, loadPreferences, savePreferences, scopeSamples } from '../src/preferences.ts';
 import { alignScope, scopeReference, scopeSample } from '../src/scope-align.ts';
-import { DEFAULT_CLOCK, DEFAULT_PATCH, DRUMS, KEY_NOTES, frequency, keyboardCode, nearestNote, noteRegisters, readBlock, readFnum, VOICES } from '../src/opll.ts';
+import {
+  CLOCK_MIN, DEFAULT_A4, DEFAULT_CLOCK, DEFAULT_KEYBOARD_DEGREE, DEFAULT_PATCH, DRUMS, KEYBOARD_OCTAVE, MAX_KEYBOARD_DEGREE,
+  frequency, keyboardCode, keyboardMapping, nearestNote, noteRegisters, readBlock, readFnum, VOICES,
+} from '../src/opll.ts';
 import { parseVgm, readVgm } from '../src/vgm.ts';
 import { demoSong } from '../src/demo.ts';
 import { readOpllPresets } from '../scripts/read-opll-presets.mjs';
@@ -131,14 +134,33 @@ test('new chip banks and manually enabled rhythm start with zero volume attenuat
 });
 
 test('Shift without a physical code maps to C5 and a labeled left Shift maps to F3', () => {
+  const mapping = keyboardMapping(DEFAULT_KEYBOARD_DEGREE, DEFAULT_CLOCK, DEFAULT_A4);
   const forwarded = keyboardCode({ key: 'Shift', code: '', location: 0 });
   const left = keyboardCode({ key: 'Shift', code: 'ShiftLeft', location: 1 });
-  assert.equal(KEY_NOTES[forwarded], 72);
-  assert.equal(KEY_NOTES[left], 53);
+  assert.equal(mapping.get(forwarded), 72);
+  assert.equal(mapping.get(left), 53);
   assert.equal(keyboardCode({ key: 'Shift', code: 'ShiftRight', location: 2 }), forwarded);
-  assert.equal(KEY_NOTES.KeyC, 59);
-  assert.equal(KEY_NOTES.KeyF, undefined);
+  assert.equal(mapping.get('KeyC'), 59);
+  assert.equal(mapping.has('KeyF'), false);
   assert.equal(DRUMS.find(drum => drum.code === 'BD').keyboard, 'Space');
+});
+
+test('keyboard transposition maps only existing black keys and stays within the playable range', () => {
+  const map = degree => keyboardMapping(degree, DEFAULT_CLOCK, DEFAULT_A4);
+  const shifted = map(DEFAULT_KEYBOARD_DEGREE + 1);
+  assert.equal(shifted.get('KeyV'), 62);
+  assert.equal(shifted.get('KeyF'), 61);
+  assert.equal(shifted.get('KeyJ'), 66);
+  assert.equal(shifted.get('Quote'), 73);
+  assert.equal(shifted.has('KeyD'), false);
+  assert.equal(shifted.has('KeyH'), false);
+  assert.deepEqual(map(DEFAULT_KEYBOARD_DEGREE + KEYBOARD_OCTAVE + 1),
+    new Map(Array.from(shifted, ([code, note]) => [code, note + 12])));
+  assert.equal(map(0).get('KeyV'), 12);
+  assert.equal(map(0).has('KeyC'), false);
+  assert.equal(map(MAX_KEYBOARD_DEGREE).get('KeyV'), 108);
+  assert.equal(map(MAX_KEYBOARD_DEGREE).has('Comma'), false);
+  assert.equal(keyboardMapping(MAX_KEYBOARD_DEGREE, CLOCK_MIN, DEFAULT_A4).has('KeyV'), false);
 });
 
 test('VGZ parsing preserves mixed-chip waits, loop offsets and VRC7 header flags', async () => {
@@ -171,6 +193,55 @@ test('VGM applies writes on sample boundaries, pauses without advancing, and loo
   assert.equal(engine.snapshot().position, 101);
   assert.equal(engine.snapshot().transport, 'playing');
   assert.equal(engine.snapshot().scope.length, SCOPE_HISTORY * VOICES);
+});
+
+test('stopping VGM keeps the playback chip and recalls its silent manual bank', () => {
+  const engine = create();
+  engine.command({ kind: 'configure', chip: 'VRC7', clock: 3500000 });
+  write(engine, 0x30, 0x97);
+  press(engine, 'V', 60);
+  engine.command({ kind: 'configure', chip: 'YM2413' });
+  write(engine, 0x30, 0x45);
+  const song = parseVgm(fixture([0x51, 0x30, 0x11, 0x51, 0x20, 0x18, 0x62, 0x66],
+    { clock: (DEFAULT_CLOCK | 0x80000000) >>> 0 }).buffer);
+  engine.command({ kind: 'song', song, loop: false });
+  engine.render(new Float32Array(1));
+  assert.equal(engine.registers[0x30], 0x11);
+  assert.equal(gate(engine, 0), true);
+  engine.command({ kind: 'song-toggle' });
+  engine.command({ kind: 'song-stop' });
+  const stopped = engine.snapshot();
+  assert.equal(stopped.transport, 'manual');
+  assert.equal(stopped.position, 0);
+  assert.equal(stopped.session.activeChip, 'VRC7');
+  assert.equal(stopped.chip, 'VRC7');
+  assert.equal(stopped.clock, 3500000);
+  assert.equal(stopped.registers[0x30], 0x97);
+  assert.equal(stopped.session.banks.YM2413.registers[0x30], 0x45);
+  assert.equal(gate(engine, 0), false);
+});
+
+test('stopping VGM keeps its last YM2413 mode and preserves the manual melody backup', () => {
+  const engine = create();
+  write(engine, 0x36, 0x87);
+  const song = parseVgm(fixture([0x51, 0x0e, 0, 0x62, 0x51, 0x0e, 0x30, 0x51, 0x36, 0x0f, 0x62, 0x66]).buffer);
+  engine.command({ kind: 'song', song, loop: false });
+  engine.render(new Float32Array(736));
+  assert.equal(engine.registers[0x0e], 0x30);
+  const playing = engine.snapshot();
+  engine.command({ kind: 'song-stop' });
+  const stopped = engine.snapshot();
+  assert.ok(stopped.settingsRevision > playing.settingsRevision);
+  assert.equal(stopped.registers[0x0e], 0x20);
+  assert.equal(stopped.registers[0x36], 0);
+
+  const melody = parseVgm(fixture([0x51, 0x0e, 0x20, 0x62, 0x51, 0x0e, 0, 0x62, 0x66]).buffer);
+  engine.command({ kind: 'song', song: melody, loop: false });
+  engine.render(new Float32Array(1471));
+  assert.equal(engine.snapshot().transport, 'ended');
+  engine.command({ kind: 'song-stop' });
+  assert.equal(engine.registers[0x0e], 0);
+  assert.equal(engine.registers[0x36], 0x87);
 });
 
 test('manual banks survive a reload with separate clocks, silent gates and a rhythm backup', () => {
@@ -311,12 +382,12 @@ test('application preferences restore independently and keep valid defaults', ()
   const values = new Map();
   const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
   assert.deepEqual(loadPreferences(storage), DEFAULT_PREFERENCES);
-  const custom = { gain: 200, a4: 415.5, scopeMs: 88, patchView: 'custom', language: 'zh-CN', envelopeHoldMs: 543,
+  const custom = { gain: 200, a4: 415.5, scopeMs: 88, patchView: 'custom', language: 'zh-CN', envelopeHoldMs: 543, keyboardDegree: 31,
     disabledVoices: { YM2413: 0x2017, VRC7: 0x10 } };
   savePreferences(storage, custom);
   assert.deepEqual(loadPreferences(storage), custom);
   assert.equal(restoreSession(storage).activeChip, 'YM2413');
-  savePreferences(storage, { ...custom, gain: 0, a4: -1, scopeMs: 1000, patchView: '?', envelopeHoldMs: 0,
+  savePreferences(storage, { ...custom, gain: 0, a4: -1, scopeMs: 1000, patchView: '?', envelopeHoldMs: 0, keyboardDegree: MAX_KEYBOARD_DEGREE + 1,
     disabledVoices: { YM2413: -1, VRC7: 64 } });
   assert.deepEqual(loadPreferences(storage), { ...DEFAULT_PREFERENCES, gain: 0, language: 'zh-CN' });
   savePreferences(storage, { gain: 72, language: 'zh-CN' });
@@ -381,51 +452,50 @@ test('disabling a sounding voice produces the same release as a manual key-off',
   assert.equal(gate(engine, 0), false);
 });
 
-test('a disabled drum cannot be keyed by its pad, its trigger bit, or the shared key', () => {
+test('a disabled drum rejects individual triggers and can still sound from a shared key', () => {
   const engine = create();
   engine.command({ kind: 'mode', rhythm: true });
   disableVoice(engine, 10);
   engine.command({ kind: 'drum', voice: 10, down: true });
   engine.command({ kind: 'drum-gate', voice: 10, value: true });
   assert.equal(engine.registers[0x0e], 0x20);
-  write(engine, 0x0e, 0x29);
+  write(engine, 0x0e, 0x21);
+  assert.equal(engine.registers[0x0e], 0x20);
   write(engine, 0x27, 0x15);
-  assert.equal(engine.registers[0x0e], 0x28);
-  assert.equal(engine.registers[0x27], 0x05);
+  assert.equal(engine.registers[0x0e], 0x20);
+  assert.equal(engine.registers[0x27], 0x15);
   engine.render(new Float32Array(512));
-  let snapshot = engine.snapshot();
-  assert.equal(snapshot.envelopes[14] & 127, 127);
-  assert.equal(max(snapshot.scope.subarray(10 * SCOPE_HISTORY, 11 * SCOPE_HISTORY)), 0);
-  assert.ok(max(snapshot.scope.subarray(11 * SCOPE_HISTORY, 12 * SCOPE_HISTORY)) > 0);
-  disableVoice(engine, 10, false);
-  engine.render(new Float32Array(512));
-  assert.equal(engine.snapshot().envelopes[14] & 127, 127);
-  write(engine, 0x27, 0x05);
-  engine.command({ kind: 'drum', voice: 10, down: true });
-  assert.equal(engine.registers[0x0e] & 1, 1);
-  engine.render(new Float32Array(256));
-  snapshot = engine.snapshot();
+  const snapshot = engine.snapshot();
   assert.ok(max(snapshot.scope.subarray(10 * SCOPE_HISTORY, 11 * SCOPE_HISTORY)) > 0);
+  assert.ok(max(snapshot.scope.subarray(11 * SCOPE_HISTORY, 12 * SCOPE_HISTORY)) > 0);
 });
 
-test('disabling one drum already held by a shared key releases it without retriggering the other', () => {
+test('a shared drum key stays high for one enabled owner and is masked if both owners are disabled', () => {
   const engine = create();
   engine.command({ kind: 'mode', rhythm: true });
   write(engine, 0x27, 0x15);
   engine.render(new Float32Array(512));
   const before = engine.snapshot();
-  assert.ok((before.envelopes[14] & 127) < 127);
-  assert.ok((before.envelopes[15] & 127) < 127);
   disableVoice(engine, 10);
   const after = engine.snapshot();
-  assert.equal(after.registers[0x27], 0x05);
-  assert.equal(after.registers[0x0e], 0x28);
-  assert.equal(after.envelopes[14] >> 8, 3);
-  assert.equal(after.envelopes[15], before.envelopes[15]);
+  assert.equal(after.registers[0x27], 0x15);
+  assert.equal(after.registers[0x0e], 0x20);
+  assert.deepEqual(after.envelopes, before.envelopes);
   assert.deepEqual(after.drums, before.drums);
+  disableVoice(engine, 11);
+  assert.equal(engine.registers[0x27], 0x05);
+  write(engine, 0x27, 0x37);
+  assert.equal(engine.registers[0x27], 0x27);
+  disableVoice(engine, 10, false);
+  write(engine, 0x27, 0x35);
+  assert.equal(engine.registers[0x27], 0x25);
+  write(engine, 0x27, 0x25);
+  write(engine, 0x27, 0x35);
+  assert.equal(engine.registers[0x27], 0x35);
+  assert.equal(engine.registers[0x0e], 0x20);
 });
 
-test('VGM shared keys and individual triggers keep the enabled drum on until both sources release', () => {
+test('VGM preserves both shared drum gates and independent trigger writes', () => {
   for (const [address, disabled, individual] of [[0x27, 10, 0x08], [0x28, 13, 0x04]]) {
     const engine = create();
     disableVoice(engine, disabled);
@@ -439,11 +509,10 @@ test('VGM shared keys and individual triggers keep the enabled drum on until bot
     engine.command({ kind: 'song', song, loop: false });
     const block = new Float32Array(512);
     engine.render(block);
-    assert.equal(engine.registers[address], 0x05);
-    assert.equal(engine.registers[0x0e], 0x20 | individual);
-    disableVoice(engine, disabled, false);
+    assert.equal(engine.registers[address], 0x15);
+    assert.equal(engine.registers[0x0e], 0x20);
     engine.render(block);
-    assert.equal(engine.registers[address], 0x07);
+    assert.equal(engine.registers[address], 0x17);
     assert.equal(engine.registers[0x0e], 0x20 | individual);
     engine.render(block);
     assert.equal(engine.registers[address], 0x07);
@@ -454,6 +523,19 @@ test('VGM shared keys and individual triggers keep the enabled drum on until bot
     assert.equal(engine.registers[address], 0x17);
     assert.equal(engine.registers[0x0e], 0x20);
   }
+});
+
+test('VGM masks shared drum keys when both owners are disabled, preserving the other bits', () => {
+  const engine = create();
+  for (const voice of [10, 11, 12, 13]) disableVoice(engine, voice);
+  const song = parseVgm(fixture([0x51, 0x0e, 0x20, 0x51, 0x27, 0x35, 0x51, 0x28, 0x17, 0x62, 0x66]).buffer);
+  engine.command({ kind: 'song', song, loop: false });
+  const block = new Float32Array(512);
+  engine.render(block);
+  assert.equal(engine.registers[0x27], 0x25);
+  assert.equal(engine.registers[0x28], 0x07);
+  assert.equal(engine.registers[0x0e], 0x20);
+  assert.ok(block.every(sample => sample === 0));
 });
 
 test('VGM pitch writes cannot revive a disabled note before the next recorded key edge', () => {

@@ -39,12 +39,35 @@ export const PALETTE = [
   '#7ae4ba', '#6ebcfc', '#ecbc6f', '#c69cf4', '#f18fa1', '#8cd2d9', '#acda79',
   '#ed9a68', '#a4a9fc', '#edab71', '#7bd4dc', '#ef8d96', '#d5afef', '#e9d478',
 ];
-export const KEY_NOTES: Record<string, number> = {
-  ShiftLeft: 53, KeyZ: 55, KeyX: 57, KeyC: 59, KeyV: 60, KeyB: 62,
-  KeyN: 64, KeyM: 65, Comma: 67, Period: 69, Slash: 71, ShiftRight: 72,
-  KeyA: 54, KeyS: 56, KeyD: 58, KeyG: 61, KeyH: 63,
-  KeyK: 66, KeyL: 68, Semicolon: 70,
-};
+const WHITE_KEYS = ['ShiftLeft', 'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'KeyN', 'KeyM', 'Comma', 'Period', 'Slash', 'ShiftRight'];
+const BLACK_KEYS = ['KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'Semicolon', 'Quote'];
+const NATURAL_PITCHES = [0, 2, 4, 5, 7, 9, 11];
+export const KEYBOARD_OCTAVE = NATURAL_PITCHES.length;
+export const DEFAULT_KEYBOARD_DEGREE = 4 * KEYBOARD_OCTAVE;
+export const MAX_KEYBOARD_DEGREE = 8 * KEYBOARD_OCTAVE;
+export const LOWEST_PIANO_NOTE = 12;
+
+export function keyboardAnchorNote(degree: number) {
+  const octave = Math.floor(degree / KEYBOARD_OCTAVE);
+  return LOWEST_PIANO_NOTE + octave * 12 + NATURAL_PITCHES[degree - octave * KEYBOARD_OCTAVE];
+}
+
+export function keyboardMapping(degree: number, clock: number, a4: number) {
+  const mapping = new Map<string, number>();
+  const lowestDegree = degree - WHITE_KEYS.indexOf('KeyV');
+  const limit = frequency(511, 7, clock);
+  const playable = (note: number) => note >= LOWEST_PIANO_NOTE && noteFrequency(note, a4) <= limit;
+  WHITE_KEYS.forEach((code, index) => {
+    const position = lowestDegree + index;
+    const note = keyboardAnchorNote(position);
+    if (playable(note)) mapping.set(code, note);
+    const black = BLACK_KEYS[index];
+    if (black && keyboardAnchorNote(position + 1) - note === 2 && playable(note + 1)) {
+      mapping.set(black, note + 1);
+    }
+  });
+  return mapping;
+}
 
 export function keyboardCode({ key, code, location }: Pick<KeyboardEvent, 'key' | 'code' | 'location'>) {
   if (key !== 'Shift' || code === 'ShiftLeft' || code === 'ShiftRight') return code;

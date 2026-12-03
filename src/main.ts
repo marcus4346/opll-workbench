@@ -2,8 +2,8 @@ import './style.css';
 import workletUrl from './worklet.ts?worker&url';
 import { layout } from './layout.ts';
 import {
-  AUDIO_RATE, CLOCK_MAX, CLOCK_MIN, DRUMS, KEY_NOTES, PALETTE, UI_REFRESH_LIMIT, VOICES,
-  canonicalAddress, frequency, hex, keyboardCode, nearestNote, noteFrequency, noteName, noteRegisters,
+  AUDIO_RATE, CLOCK_MAX, CLOCK_MIN, DRUMS, LOWEST_PIANO_NOTE, MAX_KEYBOARD_DEGREE, PALETTE, UI_REFRESH_LIMIT, VOICES,
+  canonicalAddress, frequency, hex, keyboardAnchorNote, keyboardCode, keyboardMapping, nearestNote, noteFrequency, noteName, noteRegisters,
   readBlock, readDrumKey, readFnum, registerAllowed, registerGateVoices, type Chip,
 } from './opll.ts';
 import {
@@ -109,13 +109,12 @@ function say(message?: () => string) {
 }
 
 function startAudio() {
+  if (starting) return starting;
   if (node && audio?.state === 'running') return Promise.resolve(node);
   if (node && audio) {
     const ready = node;
     return audio.resume().then(() => ready);
   }
-  if (starting) return starting;
-
   setAudioStatus('audioStarting');
   audioStart.disabled = true;
   starting = (async () => {
@@ -134,22 +133,36 @@ function startAudio() {
         gain: preferences.gain / 100, scopeLength: scopeSamples(preferences.scopeMs), disabledVoices: preferences.disabledVoices,
       },
     });
-    stagedImport = null;
-    processor.port.onmessage = ({ data }: MessageEvent<Snapshot>) => receive(data);
-    processor.onprocessorerror = () => {
-      processor.disconnect();
-      node = undefined;
-      void context.close();
-      audio = undefined;
-      starting = undefined;
-      audioStart.disabled = false;
-      audioStart.hidden = false;
-      setAudioStatus('audioError');
-      get('#audio-dot').classList.remove('live');
-      say(() => t('audioRestart'));
-    };
+    const ready = new Promise<void>((resolve, reject) => {
+      let initial = true;
+      processor.port.onmessage = ({ data }: MessageEvent<Snapshot>) => {
+        receive(data, initial);
+        if (initial) {
+          initial = false;
+          resolve();
+        }
+      };
+      processor.onprocessorerror = () => {
+        processor.disconnect();
+        if (initial) {
+          reject(new WorkbenchError('audioRestart'));
+          return;
+        }
+        node = undefined;
+        void context.close();
+        audio = undefined;
+        audioStart.disabled = false;
+        audioStart.hidden = false;
+        setAudioStatus('audioError');
+        get('#audio-dot').classList.remove('live');
+        say(() => t('audioRestart'));
+      };
+    });
     processor.connect(context.destination);
     node = processor;
+    await ready;
+    stagedImport = null;
+    starting = undefined;
     audioStart.hidden = true;
     setAudioStatus('audioRunning');
     get('#audio-dot').classList.add('live');
@@ -157,6 +170,7 @@ function startAudio() {
     return processor;
   })().catch(error => {
     starting = undefined;
+    node = undefined;
     void audio?.close();
     audio = undefined;
     audioStart.disabled = false;
@@ -168,7 +182,7 @@ function startAudio() {
 }
 
 function send(command: Command) {
-  if (node && audio?.state === 'running') {
+  if (!starting && node && audio?.state === 'running') {
     node.port.postMessage(command);
     return;
   }
@@ -211,8 +225,13 @@ const rowGlow = new Float64Array(64);
 const pendingBitChanges = new Uint8Array(64);
 const keyboard = get('#keyboard');
 const piano = new Map<number, HTMLButtonElement>();
+const keyboardSteps = all<HTMLButtonElement>('[data-keyboard-step]');
+const keyboardAnchor = get('#keyboard-anchor');
+const playingKeys = get('#playing-keys');
+let keyboardNotes = new Map<string, number>();
+let keyboardMappingSignature = '';
 const keyboardNames: Record<string, string> = {
-  ShiftLeft: 'L⇧', ShiftRight: 'R⇧', Comma: ',', Period: '.', Slash: '/', Semicolon: ';',
+  ShiftLeft: 'L⇧', ShiftRight: 'R⇧', Comma: ',', Period: '.', Slash: '/', Semicolon: ';', Quote: "'",
 };
 
 function isRhythm() { return state.chip === 'YM2413' && Boolean(state.registers[0x0e] & 32); }
@@ -515,13 +534,13 @@ const drumKeys = new Map<string, number>(DRUMS.map(drum => [drum.keyboard, drum.
 
 function buildKeyboard() {
   const signature = state.clock + ':' + preferences.a4;
-  if (keyboardSignature === signature) return;
+  if (keyboardSignature === signature) return false;
   keyboardSignature = signature;
   piano.clear();
   keyboard.replaceChildren();
   const limit = frequency(511, 7, state.clock);
   let white = 0;
-  for (let note = 12; noteFrequency(note, preferences.a4) <= limit; note++) {
+  for (let note = LOWEST_PIANO_NOTE; noteFrequency(note, preferences.a4) <= limit; note++) {
     const pitch = noteName(note);
     const black = pitch.includes('♯');
     const key = document.createElement('button');
@@ -531,12 +550,7 @@ function buildKeyboard() {
     key.dataset.note = String(note);
     key.style.setProperty('--slot', String(white));
     key.setAttribute('aria-label', pitch);
-    const mapping = Object.entries(KEY_NOTES).find(([, mapped]) => mapped === note);
-    if (mapping) {
-      const label = document.createElement('kbd');
-      label.textContent = keyboardNames[mapping[0]] ?? mapping[0].replace('Key', '');
-      key.append(label);
-    }
+    key.append(document.createElement('kbd'));
     if (pitch.startsWith('C') && !black) {
       const name = document.createElement('span');
       name.textContent = pitch;
@@ -547,10 +561,41 @@ function buildKeyboard() {
     if (!black) white++;
   }
   keyboard.style.setProperty('--whites', String(white));
+  return true;
 }
 
+function renderKeyboardMapping() {
+  const degree = preferences.keyboardDegree;
+  const signature = degree + ':' + preferences.language;
+  if (!buildKeyboard() && keyboardMappingSignature === signature) return;
+  keyboardMappingSignature = signature;
+  keyboardNotes = keyboardMapping(degree, state.clock, preferences.a4);
+  const labels = new Map(Array.from(keyboardNotes, ([code, note]) => [note, keyboardNames[code] ?? code.replace('Key', '')]));
+  piano.forEach((key, note) => {
+    const label = key.querySelector('kbd')!;
+    label.textContent = labels.get(note) ?? '';
+    label.hidden = !labels.has(note);
+  });
+  const left = keyboardNotes.get('ShiftLeft');
+  const right = keyboardNotes.get('ShiftRight');
+  playingKeys.textContent = t('keys', { left: left === undefined ? '—' : noteName(left), right: right === undefined ? '—' : noteName(right) });
+  const anchor = 'V · ' + noteName(keyboardAnchorNote(degree));
+  if (keyboardAnchor.textContent !== anchor) keyboardAnchor.textContent = anchor;
+  keyboardSteps.forEach(button => {
+    const next = degree + Number(button.dataset.keyboardStep);
+    button.disabled = next < 0 || next > MAX_KEYBOARD_DEGREE;
+    button.title = t(button.dataset.i18nLabel as MessageKey);
+  });
+}
+
+keyboardSteps.forEach(button => button.addEventListener('click', () => {
+  preferences.keyboardDegree += Number(button.dataset.keyboardStep);
+  persistPreferences();
+  renderKeyboardMapping();
+}));
+
 function renderPerformance(timestamp: number) {
-  buildKeyboard();
+  renderKeyboardMapping();
   const pitches = new Map<number, number[]>();
   for (const voice of activeVoices()) {
     const key = state.registers[0x20 + voice];
@@ -1166,7 +1211,6 @@ function bindPointer(
     if (focusPanel) {
       event.preventDefault();
       focusPanel.focus({ preventScroll: true });
-      focusPanel.classList.add('hide-focus-ring');
     }
     const id = 'pointer-' + event.pointerId;
     target.setPointerCapture(event.pointerId);
@@ -1188,15 +1232,6 @@ function bindPointer(
 bindPointer(keyboard, '[data-note]', (id, target) => pressNote(id, Number(target.dataset.note)), get('#performance'));
 bindPointer(get('#drums'), '[data-drum]', (id, target) => pressDrum(id, Number(target.dataset.drum)));
 
-let clickedPanel: Element | null = null;
-window.addEventListener('pointerdown', event => {
-  clickedPanel = event.target instanceof Element ? event.target.closest('.panel[tabindex]') : null;
-});
-window.addEventListener('focusout', event => {
-  if (event.target instanceof Element) event.target.classList.remove('hide-focus-ring');
-  if (event.target === clickedPanel) clickedPanel = null;
-});
-
 window.addEventListener('keydown', event => {
   if (event.defaultPrevented || state.transport !== 'manual' || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
   const target = event.target;
@@ -1204,15 +1239,14 @@ window.addEventListener('keydown', event => {
       (target instanceof HTMLElement && target.isContentEditable) ||
       (target instanceof HTMLInputElement && ['text', 'number', 'file', 'search'].includes(target.type))) return;
   const code = keyboardCode(event);
-  const note = KEY_NOTES[code];
+  renderKeyboardMapping();
+  const note = keyboardNotes.get(code);
   const drum = isRhythm() ? drumKeys.get(code) : undefined;
   if (typeof note === 'number' || drum !== undefined) {
     if (drum !== undefined && target instanceof HTMLElement) {
       if (target instanceof HTMLInputElement && target.type === 'range' && code.startsWith('Arrow')) return;
-      if (code === 'Space' && target.closest('summary, input[type="checkbox"]')) return;
+      if (code === 'Space' && target.closest('summary, input[type="checkbox"], .keyboard-transpose button')) return;
     }
-    // Preserve the outline for panels reached through keyboard navigation.
-    if (clickedPanel && target === clickedPanel) clickedPanel.classList.add('hide-focus-ring');
     event.preventDefault();
     if (!event.repeat) {
       if (typeof note === 'number') pressNote(code, note);
@@ -1273,12 +1307,18 @@ function drawFrame(timestamp: number) {
   forceRender = false;
   render(force);
 }
-function receive(snapshot: Snapshot) {
-  const now = performance.now();
-  snapshot.drums.forEach((count, index) => { if (count !== state.drums[index]) drumGlow[index] = now + 110; });
-  snapshot.revisions.forEach((count, address) => { if (count !== state.revisions[address]) rowGlow[address] = now + 160; });
-  if (snapshot.chip !== state.chip) pendingBitChanges.fill(0);
-  snapshot.changedBits.forEach((mask, address) => { pendingBitChanges[address] |= mask; });
+function receive(snapshot: Snapshot, initial: boolean) {
+  if (initial) {
+    drumGlow.fill(0);
+    rowGlow.fill(0);
+    pendingBitChanges.fill(0);
+  } else {
+    const now = performance.now();
+    snapshot.drums.forEach((count, index) => { if (count !== state.drums[index]) drumGlow[index] = now + 110; });
+    snapshot.revisions.forEach((count, address) => { if (count !== state.revisions[address]) rowGlow[address] = now + 160; });
+    if (snapshot.chip !== state.chip) pendingBitChanges.fill(0);
+    snapshot.changedBits.forEach((mask, address) => { pendingBitChanges[address] |= mask; });
+  }
   const shouldSave = snapshot.settingsRevision !== state.settingsRevision;
   const chipChanged = snapshot.session.activeChip !== state.session.activeChip;
   state = snapshot;
